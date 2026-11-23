@@ -273,7 +273,13 @@ fn central_history_survives_restart_offline_files_and_shared_inputs() {
             json!({"session_id":sid,"wait_ms":30000}),
         );
     }
+    let origin_query = json!({"action":"provenance","project_root":first,"artifact_id":artifact});
+    let before = rpc(&host, "history.query", origin_query.clone());
     drop(host);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("DROP INDEX artifacts_producer; DROP INDEX history_execution;")
+        .unwrap();
     let mut host = ServiceHost::with_mock_workers();
     host.history = HistoryStore::new(database);
     assert_eq!(
@@ -283,11 +289,8 @@ fn central_history_survives_restart_offline_files_and_shared_inputs() {
             .len(),
         2
     );
-    let provenance = rpc(
-        &host,
-        "history.query",
-        json!({"action":"provenance","project_root":first,"artifact_id":artifact}),
-    );
+    let provenance = rpc(&host, "history.query", origin_query);
+    assert_eq!(before, provenance);
     assert_eq!(
         provenance["artifact"]["producer_execution_id"],
         marker["execution_id"]
@@ -395,4 +398,50 @@ fn moving_active_workspace_preserves_control_and_requires_close_before_relink() 
     );
     assert_eq!(facts["operations"][0]["status"], "success");
     assert!(facts["operations"][0]["output_error"].is_string());
+}
+
+#[test]
+fn superseded_session_archive_does_not_publish_streams() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = ServiceHost::with_mock_workers();
+    let opened = rpc(
+        &host,
+        "session.open",
+        json!({
+            "project_root":temp.path(), "target":{"kind":"file","path":"fixture.dmp"}, "wait_ms":30000
+        }),
+    );
+    let workspace = host
+        .history
+        .open_workspace(temp.path().join(INTERNAL_WORKSPACE_DIR))
+        .unwrap();
+    let mut old = workspace.sessions().unwrap().pop().unwrap();
+    let mut latest = old.clone();
+    latest.updated_at.unix_millis += 10000;
+    workspace.save_session(&latest).unwrap();
+    let id = next_artifact_ref();
+    old.artifacts.push(id.clone());
+    let meta = ArtifactMetadata {
+        artifact_id: id.clone(),
+        kind: "debug.session_stream".into(),
+        relative_path: session_relative_path(&old.session_id, "session-output.log"),
+        created_at: Timestamp::now(),
+        operation_id: None,
+        producer_session_id: Some(old.session_id.clone()),
+        producer_execution_id: None,
+        byte_len: Some(42),
+        description: None,
+    };
+    assert!(
+        !workspace
+            .save_session_with_artifacts(&old, &[meta])
+            .unwrap()
+    );
+    assert!(workspace.get_artifact(&id).unwrap().is_none());
+    assert!(!workspace.sessions().unwrap()[0].artifacts.contains(&id));
+    rpc(
+        &host,
+        "session.close",
+        json!({"session_id":opened["session_id"],"wait_ms":30000}),
+    );
 }

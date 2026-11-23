@@ -149,6 +149,7 @@ impl ServiceHost {
                     "create",
                     OperationStatus::Success,
                     &error,
+                    &RegisteredWorkerWrites::default(),
                 )?;
                 return Ok(
                     json!({"session_id":session_id,"operation_id":operation_id,"operation_status":"success",
@@ -622,6 +623,12 @@ impl ServiceHost {
                         {
                             canceled_step_index = Some(index);
                         }
+                        if operation.status == ServiceOperationStatus::Failed {
+                            failed_step_index.get_or_insert(index);
+                        }
+                        if let Some(error) = &operation.details.output_error {
+                            output_error.get_or_insert_with(|| error.clone());
+                        }
                         artifact_refs.extend(operation.artifacts.clone());
                         raw_output_ref = operation.raw_output.clone().or(raw_output_ref);
                     }
@@ -629,7 +636,7 @@ impl ServiceHost {
                 }
                 Err(error) => {
                     let state = self.lock_state()?;
-                    let (step_status, step_artifacts, step_raw_output) = state
+                    let (step_status, step_artifacts, step_raw_output, step_output_error) = state
                         .operations
                         .get(step_operation_id.id.as_str())
                         .map(|operation| {
@@ -637,10 +644,12 @@ impl ServiceHost {
                                 operation.status.clone(),
                                 operation.artifacts.clone(),
                                 operation.raw_output.clone(),
+                                operation.details.output_error.clone(),
                             )
                         })
-                        .unwrap_or((ServiceOperationStatus::Running, Vec::new(), None));
+                        .unwrap_or((ServiceOperationStatus::Running, Vec::new(), None, None));
                     drop(state);
+                    output_error = output_error.or(step_output_error);
                     unknown_step |= step_status == ServiceOperationStatus::Unknown;
                     if step_status == ServiceOperationStatus::Running {
                         self.finish_operation_in_memory(
@@ -719,8 +728,7 @@ impl ServiceHost {
                 stop_reason = Some("canceled");
                 break;
             }
-            if canceled_step_index.is_some() {
-                stop_reason = Some("canceled");
+            if failed_step_index.is_some() && !params.continue_on_error {
                 break;
             }
             let current_session = self.reusable_debug_session(&session.session_id);
@@ -807,8 +815,6 @@ impl ServiceHost {
             "operation_id": batch_operation_id,
             "operation_status": status,
             "failed_step_index": failed_step_index,
-            "stop_reason": stop_reason,
-            "unexecuted_steps": (steps.len()..params.commands.len()).collect::<Vec<_>>(),
             "stop_reason": stop_reason,
             "unexecuted_steps": (steps.len()..params.commands.len()).collect::<Vec<_>>(),
             "output_error": output_error,

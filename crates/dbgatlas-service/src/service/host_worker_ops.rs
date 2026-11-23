@@ -183,6 +183,7 @@ impl ServiceHost {
                             &audit_command,
                             OperationStatus::Success,
                             &error,
+                            &RegisteredWorkerWrites::default(),
                         )?;
                         return Err(error);
                     }
@@ -274,6 +275,14 @@ impl ServiceHost {
                     } else {
                         OperationStatus::Failed
                     };
+                    let (registered, message) =
+                        match register_worker_writes(workspace, &operation_id, &writes) {
+                            Ok(saved) => (saved, message),
+                            Err(error) => (
+                                RegisteredWorkerWrites::default(),
+                                format!("{message}; artifact registration failed: {error}"),
+                            ),
+                        };
                     self.record_debug_artifact_registration_failure(
                         session,
                         workspace,
@@ -282,10 +291,12 @@ impl ServiceHost {
                         &audit_command,
                         status.clone(),
                         &ServiceError::Worker(message.clone()),
+                        &registered,
                     )?;
                     return Ok(
                         json!({"session_id":session.session_id,"operation_id":operation_id,"operation_status":status,
-                        "artifact_refs":[],"output_error":message,"warnings":["execution result known; do not replay to recover output"]}),
+                        "artifact_refs":registered.artifacts,"raw_output_ref":registered.raw_output,
+                        "output_error":message,"warnings":["execution result known; do not replay to recover output"]}),
                     );
                 }
                 let failure_status = if code == "execution_canceled" {
@@ -304,6 +315,7 @@ impl ServiceHost {
                             &audit_command,
                             failure_status.clone(),
                             &error,
+                            &RegisteredWorkerWrites::default(),
                         )?;
                         return Err(error);
                     }
@@ -481,6 +493,7 @@ impl ServiceHost {
         audit_command: &str,
         execution_status: OperationStatus,
         error: &ServiceError,
+        writes: &RegisteredWorkerWrites,
     ) -> Result<(), ServiceError> {
         let message = format!(
             "execution status {execution_status:?}; output registration failed: {error}; do not replay the operation"
@@ -489,8 +502,8 @@ impl ServiceHost {
             operation_id,
             execution_status.clone(),
             message.clone(),
-            vec![],
-            None,
+            writes.artifacts.clone(),
+            writes.raw_output.clone(),
         )?;
         if let Some(op) = self
             .lock_state()?
@@ -512,8 +525,8 @@ impl ServiceHost {
                 status: execution_status.clone(),
                 created_at: Timestamp::now(),
                 summary: message,
-                artifacts: vec![],
-                raw_output: None,
+                artifacts: writes.artifacts.clone(),
+                raw_output: writes.raw_output.clone(),
             },
         )?;
         workspace.append_command_audit(&CommandAuditRecord {
@@ -523,8 +536,8 @@ impl ServiceHost {
             command: audit_command.into(),
             created_at: Timestamp::now(),
             status: execution_status,
-            artifacts: vec![],
-            raw_output: None,
+            artifacts: writes.artifacts.clone(),
+            raw_output: writes.raw_output.clone(),
         })?;
         Ok(())
     }
@@ -566,6 +579,7 @@ impl ServiceHost {
                             &audit_command,
                             OperationStatus::Success,
                             &error,
+                            &RegisteredWorkerWrites::default(),
                         )?;
                         return Err(error);
                     }
@@ -655,6 +669,7 @@ impl ServiceHost {
                             &audit_command,
                             OperationStatus::Failed,
                             &error,
+                            &RegisteredWorkerWrites::default(),
                         )?;
                         return Err(error);
                     }

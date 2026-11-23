@@ -826,6 +826,14 @@ impl WorkerSupervisor for BadEvalWriteSupervisor {
         request: WorkerRequest,
     ) -> Result<WorkerResponse, ServiceError> {
         match request {
+            WorkerRequest::EvalDebugCommand { command, .. }
+                if command == "archive-after-failure" =>
+            {
+                Ok(WorkerResponse::failed(
+                    "execution_failed_output_failed",
+                    "archive interrupted",
+                ))
+            }
             WorkerRequest::EvalDebugCommand {
                 session_id,
                 operation_id: _,

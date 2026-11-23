@@ -14,7 +14,7 @@
 | Command output | Raw command previews, live/final UTF-8 cursor reads and separate session streams; full files retain session/execution producer attribution | [output_read.rs](../crates/dbgatlas-service/src/service/output_read.rs) |
 | ETW | Dedicated recording worker owns NativeEtwController, native session and real-time consumer; service owns admission and final artifact registration | [host_recording.rs](../crates/dbgatlas-service/src/service/host_recording.rs) |
 | TTD recording | Dedicated worker runs identity helpers, recorder and stop tools; helper ownership handshake and Job protect process cleanup | [recording_support.rs](../crates/dbgatlas-service/src/service/recording_support.rs) |
-| Persistence | Service-owned SQLite catalog and format-2 workspace identity. Session/recording files retain full output. | [workspace storage](../crates/dbgatlas-workspace/src/history.rs) |
+| Persistence | Service-owned SQLite catalog and format-2 workspace identity. Session/recording files retain full output. Missing secondary indexes are recreated on catalog open. | [workspace storage](../crates/dbgatlas-workspace/src/history.rs) |
 | Generic adapter | Synchronous invocation and artifact registration; not the complete debug backend lifecycle | [adapter](../crates/dbgatlas-adapter/src/lib.rs), [core](../crates/dbgatlas-core/src/lib.rs) |
 | Installation | Windows service, isolated runtime payload and service.update workflow | [install configuration](install-configuration.md) |
 
@@ -41,7 +41,7 @@ Real Codex app-server MCP calls cover discovery, short/long commands, output rea
 
 Execution get/read and retry keys retain only this service instance's runtime association. `execution.list` reads persisted facts and projects old unfinished records as unknown; this does not restore a debugger after restart. Historical executions and their updates are stored in the controller catalog.
 
-Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Remote backends, stable target matching and Linux remain planned.
+Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. Remote backends, stable target matching and Linux remain planned.
 
 ## Validation evidence
 
@@ -59,3 +59,7 @@ Iteration 2 evidence and explicit untested paths are recorded in [iteration-2-va
 [Management MVP validation](management-mvp-validation.md) records 168 relevant tests, release/install checks, connected MCP records, historical file reads and six real headless-browser checks on 2026-11-17. SQLite and large-workspace performance remain outside M1.
 
 [M2 validation](management-m2-validation.md) covers central project discovery, restart, execution history, offline files and recorded artifact reuse.
+
+[M3 validation](management-m3-validation.md) covers process termination during native execution, interrupted output archival, missing and truncated output, recovery of six secondary indexes, and installed MCP, CLI and browser checks.
+
+Windows user crash-dump snapshots omit the optional scope frame index so opening and observing the session do not trigger stack symbol lookup. [Installed regression evidence](management-m3-validation.md) includes same-file timings and a cold symbol-store check.

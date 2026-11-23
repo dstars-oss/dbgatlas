@@ -1176,8 +1176,15 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_state(DA_DbgEngSessionHandle* handle,
             default: break;
             }
         }
+        // Resolving a user dump's scope frame can synchronously fetch PDBs.
+        // This snapshot is on the reply path even for open and register reads.
+        ULONG debug_class = 0, qualifier = 0;
+        const bool user_dump = SUCCEEDED(session.control->GetDebuggeeType(&debug_class, &qualifier)) &&
+            debug_class == DEBUG_CLASS_USER_WINDOWS &&
+            (qualifier == DEBUG_USER_WINDOWS_SMALL_DUMP || qualifier == DEBUG_USER_WINDOWS_DUMP);
         ComPtr<IDebugSymbols3> scoped_symbols;
-        if (SUCCEEDED(session.client->QueryInterface(__uuidof(IDebugSymbols3), reinterpret_cast<void**>(scoped_symbols.put())))) {
+        if (!user_dump &&
+            SUCCEEDED(session.client->QueryInterface(__uuidof(IDebugSymbols3), reinterpret_cast<void**>(scoped_symbols.put())))) {
             ULONG frame = 0;
             if (SUCCEEDED(scoped_symbols->GetCurrentScopeFrameIndex(&frame))) out->frame_index = frame;
         }

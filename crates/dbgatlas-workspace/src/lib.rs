@@ -258,31 +258,7 @@ impl Workspace {
     }
 
     pub fn register_artifact(&self, metadata: &ArtifactMetadata) -> Result<(), WorkspaceError> {
-        self.resolve_artifact_relative_path(&metadata.relative_path)?;
-        let mut metadata = metadata.clone();
-        if let Some(id) = &metadata.operation_id {
-            if let Some(operation) = self.get_operation(id)? {
-                if let Some(session) = operation.details.session_id {
-                    if metadata
-                        .producer_session_id
-                        .as_ref()
-                        .is_some_and(|producer| producer != &session)
-                    {
-                        return Err(WorkspaceError::InvalidArtifactPath(metadata.relative_path));
-                    }
-                    metadata.producer_session_id = Some(session);
-                    if metadata
-                        .producer_execution_id
-                        .as_ref()
-                        .is_some_and(|producer| producer != id)
-                    {
-                        return Err(WorkspaceError::InvalidArtifactPath(metadata.relative_path));
-                    }
-                    metadata.producer_execution_id = Some(id.clone());
-                }
-            }
-        }
-        self.save_artifact(&metadata)
+        self.register_artifacts(std::slice::from_ref(metadata))
     }
 
     /// Resolve the registered relative path, then validate the opened object too.
@@ -631,6 +607,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(artifact.kind, "raw");
+
+        let mut next = metadata.clone();
+        next.artifact_id = ArtifactRef::new(Id::new("artifact-002").unwrap());
+        let mut conflict = metadata.clone();
+        conflict.kind = "conflicting kind".into();
+        assert!(
+            workspace
+                .register_artifacts(&[next.clone(), conflict])
+                .is_err()
+        );
+        assert!(workspace.get_artifact(&next.artifact_id).unwrap().is_none());
+        workspace.register_artifacts(&[next, metadata]).unwrap();
+        assert_eq!(workspace.list_artifacts().unwrap().len(), 2);
     }
 
     #[test]

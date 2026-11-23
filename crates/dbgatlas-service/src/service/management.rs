@@ -244,19 +244,31 @@ fn read_output(workspace: &Workspace, params: &Value) -> Result<Value, ServiceEr
         .get_artifact(&id)?
         .ok_or_else(|| ServiceError::Rpc("artifact not found".into()))?;
     let mut file = workspace.open_artifact_read(&artifact.relative_path)?;
+    let length = file.metadata()?.len();
+    if matches!(
+        artifact.kind.as_str(),
+        "debug.raw_output" | "debug.session_stream"
+    ) {
+        if let Some(expected) = artifact.byte_len.filter(|expected| *expected != length) {
+            return Err(ServiceError::Rpc(format!(
+                "archived output length changed: expected {expected} bytes, found {length}"
+            )));
+        }
+    }
     let extension = artifact
         .relative_path
         .extension()
         .and_then(OsStr::to_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(
-        extension.as_str(),
-        "txt" | "log" | "md" | "json" | "jsonl" | "csv"
-    ) {
+    if artifact.kind != "debug.raw_output"
+        && !matches!(
+            extension.as_str(),
+            "txt" | "log" | "md" | "json" | "jsonl" | "csv"
+        )
+    {
         return Ok(json!({"artifact":artifact,"binary":true,"text":"","has_more":false}));
     }
-    let length = file.metadata()?.len();
     let offset = params["offset"].as_u64().unwrap_or(0);
     if offset > length {
         return Err(ServiceError::Rpc(

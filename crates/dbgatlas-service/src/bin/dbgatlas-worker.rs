@@ -305,19 +305,14 @@ impl WorkerState {
                 let captured = session
                     .execute_to_artifact(&command, &raw_path, DEFAULT_INLINE_RESULT_BYTE_LIMIT)
                     .map_err(std::io::Error::other)?;
-                write_captured_command_response(
+                Ok(write_captured_command_response(
                     session_id,
                     operation_id,
                     command,
                     captured,
                     &artifact_dir,
                     "debug raw command output",
-                )
-                .map_err(|e| {
-                    std::io::Error::other(dbgatlas_dbgeng::DbgEngError::OutputAfterExecution(
-                        e.to_string(),
-                    ))
-                })
+                ))
             }),
             WorkerRequest::AddSymbols {
                 session_id,
@@ -342,19 +337,14 @@ impl WorkerState {
                 } else {
                     format!("add_symbols {symbol_path}")
                 };
-                write_captured_command_response(
+                Ok(write_captured_command_response(
                     session_id,
                     operation_id,
                     command,
                     captured,
                     &artifact_dir,
                     "debug add_symbols output",
-                )
-                .map_err(|e| {
-                    std::io::Error::other(dbgatlas_dbgeng::DbgEngError::OutputAfterExecution(
-                        e.to_string(),
-                    ))
-                })
+                ))
             }),
             WorkerRequest::ReadMemory {
                 session_id,
@@ -567,6 +557,15 @@ impl WorkerState {
     }
 }
 
+fn append_command_transcript(path: &Path, raw_path: &Path, command: &str) -> std::io::Result<u64> {
+    let mut transcript = OpenOptions::new().create(true).append(true).open(path)?;
+    let prefix = format!("> {}\n", command);
+    transcript.write_all(prefix.as_bytes())?;
+    let copied = std::io::copy(&mut fs::File::open(raw_path)?, &mut transcript)?;
+    transcript.write_all(b"\n")?;
+    Ok(prefix.len() as u64 + copied + 1)
+}
+
 fn write_captured_command_response(
     session_id: SessionRef,
     operation_id: OperationRef,
@@ -574,7 +573,7 @@ fn write_captured_command_response(
     captured: dbgatlas_dbgeng::ArtifactCommandOutput,
     artifact_dir: &Path,
     description: &str,
-) -> Result<WorkerResponse, std::io::Error> {
+) -> WorkerResponse {
     let raw_relative_path = session_relative_path(
         &session_id,
         &format!("raw/{}.txt", operation_id.id.as_str()),
@@ -586,15 +585,33 @@ fn write_captured_command_response(
         .join(format!("{}.txt", operation_id.id.as_str()));
     let transcript_path = artifact_dir.join("transcript.log");
     let events_path = artifact_dir.join("events.jsonl");
-    let mut transcript = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&transcript_path)?;
-    let prefix = format!("> {}\n", command);
-    transcript.write_all(prefix.as_bytes())?;
-    let copied = std::io::copy(&mut fs::File::open(&raw_path)?, &mut transcript)?;
-    transcript.write_all(b"\n")?;
-    append_event(
+    // The raw file has already been published by DbgEng. Report each completed
+    // write even if a later session log cannot be appended.
+    let mut writes = vec![WorkerArtifactWrite {
+        relative_path: raw_relative_path,
+        kind: "debug.raw_output".to_string(),
+        role: Some(WorkerArtifactRole::FullResult),
+        byte_len: captured.full_byte_len,
+        description: Some(description.to_string()),
+    }];
+    let transcript_len = match append_command_transcript(&transcript_path, &raw_path, &command) {
+        Ok(len) => len,
+        Err(error) => {
+            return WorkerResponse::Failed {
+                code: "execution_succeeded_output_failed".into(),
+                message: format!("{}: {error}", transcript_path.display()),
+                writes,
+            };
+        }
+    };
+    writes.push(WorkerArtifactWrite {
+        relative_path: transcript_relative_path,
+        kind: "debug.transcript".to_string(),
+        role: None,
+        byte_len: transcript_len,
+        description: Some("debug session transcript".to_string()),
+    });
+    if let Err(error) = append_event(
         &events_path,
         &serde_json::json!({
             "event": "output",
@@ -604,7 +621,20 @@ fn write_captured_command_response(
             "timestamp": Timestamp::now(),
             "byte_len": captured.full_byte_len,
         }),
-    )?;
+    ) {
+        return WorkerResponse::Failed {
+            code: "execution_succeeded_output_failed".into(),
+            message: format!("{}: {error}", events_path.display()),
+            writes,
+        };
+    }
+    writes.push(WorkerArtifactWrite {
+        relative_path: events_relative_path,
+        kind: "debug.events".to_string(),
+        role: None,
+        byte_len: captured.full_byte_len,
+        description: Some("debug session events".to_string()),
+    });
     let bounded = ResultPreview::utf8(&captured.preview, DEFAULT_INLINE_RESULT_BYTE_LIMIT);
     let preview_byte_len = bounded.value.len() as u64;
     let preview = ResultPreview {
@@ -613,7 +643,7 @@ fn write_captured_command_response(
         full_byte_len: captured.full_byte_len,
         inline_byte_limit: captured.inline_byte_limit,
     };
-    Ok(WorkerResponse::DebugCommand {
+    WorkerResponse::DebugCommand {
         result: DebugCommandResult {
             session_id,
             operation_id: None,
@@ -623,30 +653,8 @@ fn write_captured_command_response(
             warnings: Vec::new(),
             error: None,
         },
-        writes: vec![
-            WorkerArtifactWrite {
-                relative_path: raw_relative_path,
-                kind: "debug.raw_output".to_string(),
-                role: Some(WorkerArtifactRole::FullResult),
-                byte_len: captured.full_byte_len,
-                description: Some(description.to_string()),
-            },
-            WorkerArtifactWrite {
-                relative_path: transcript_relative_path,
-                kind: "debug.transcript".to_string(),
-                role: None,
-                byte_len: prefix.len() as u64 + copied + 1,
-                description: Some("debug session transcript".to_string()),
-            },
-            WorkerArtifactWrite {
-                relative_path: events_relative_path,
-                kind: "debug.events".to_string(),
-                role: None,
-                byte_len: captured.full_byte_len,
-                description: Some("debug session events".to_string()),
-            },
-        ],
-    })
+        writes,
+    }
 }
 
 fn write_memory_response(

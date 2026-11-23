@@ -24,9 +24,6 @@ CREATE TABLE executions (
     audit TEXT,
     PRIMARY KEY (workspace_id, id)
 );
-CREATE INDEX executions_time ON executions(workspace_id, created DESC, id DESC);
-CREATE INDEX executions_session ON executions(workspace_id, session_id, created DESC, id DESC);
-CREATE INDEX executions_status ON executions(workspace_id, status, created DESC, id DESC);
 CREATE TABLE artifacts (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     id TEXT NOT NULL,
@@ -35,7 +32,6 @@ CREATE TABLE artifacts (
     record TEXT NOT NULL,
     PRIMARY KEY (workspace_id, id)
 );
-CREATE INDEX artifacts_producer ON artifacts(workspace_id, producer_execution_id);
 CREATE TABLE history_entries (
     sequence INTEGER PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
@@ -46,6 +42,4 @@ CREATE TABLE history_entries (
     record TEXT NOT NULL,
     CHECK (session_id IS NOT NULL OR execution_id IS NOT NULL)
 );
-CREATE INDEX history_execution ON history_entries(workspace_id, execution_id, sequence);
-CREATE INDEX history_session ON history_entries(workspace_id, session_id, sequence);
 PRAGMA user_version=1;

@@ -105,6 +105,7 @@ pub(super) fn register_worker_writes(
     let mut raw_output_byte_len = None;
     let mut full_result = None;
     let mut memory = None;
+    let mut metadata = Vec::with_capacity(writes.len());
     for write in writes {
         if write.role == Some(WorkerArtifactRole::FullResult) {
             let path = workspace.resolve_artifact_relative_path(&write.relative_path)?;
@@ -128,7 +129,7 @@ pub(super) fn register_worker_writes(
         if write.kind == "debug.memory" {
             memory = Some(artifact_id.clone());
         }
-        workspace.register_artifact(&ArtifactMetadata {
+        metadata.push(ArtifactMetadata {
             producer_session_id: None,
             producer_execution_id: None,
             artifact_id: artifact_id.clone(),
@@ -138,9 +139,10 @@ pub(super) fn register_worker_writes(
             operation_id: Some(operation_id.clone()),
             byte_len: Some(write.byte_len),
             description: write.description.clone(),
-        })?;
+        });
         artifacts.push(artifact_id);
     }
+    workspace.register_artifacts(&metadata)?;
     Ok(RegisteredWorkerWrites {
         artifacts,
         raw_output,

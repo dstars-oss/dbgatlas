@@ -72,6 +72,7 @@ impl ServiceHost {
                 .ok_or_else(|| ServiceError::Rpc("max_bytes must be from 4 through 65536".into()))?
                 as usize,
         };
+        let mut archived_lengths = std::collections::HashMap::new();
         let (resource, workspace, paths, artifacts, finished, mut gap) = if session_stream {
             let sid: SessionRef = serde_json::from_value(params["session_id"].clone())?;
             let observed = self.observed_session(&sid)?;
@@ -85,8 +86,15 @@ impl ServiceHost {
                 return Err(ServiceError::Rpc("session.read currently supports debug sessions; use recording artifact references".into()));
             }
             let workspace = self.history.lookup(&session.workspace.root)?;
-            let dir = workspace.ensure_session_artifact_dir(&sid.id)?;
+            let dir = workspace.resolve_artifact_relative_path(session_relative_path(&sid, ""))?;
             let ended = session.lifecycle.is_terminal() && session.cleanup.complete;
+            if ended {
+                for meta in workspace.session_stream_artifacts(&sid)? {
+                    if let Some(len) = meta.byte_len {
+                        archived_lengths.insert(workspace.root().join(meta.relative_path), len);
+                    }
+                }
+            }
             let error = session.lifecycle == dbgatlas_model::SessionLifecycle::Failed
                 || observed["context"]["output"]["error"].as_u64().unwrap_or(0) != 0
                 || observed["context"]["engine"]["event_gap"]
@@ -128,7 +136,7 @@ impl ServiceHost {
                 .cloned()
                 .ok_or_else(|| ServiceError::SessionNotFound(sid.to_string()))?;
             let workspace = self.history.lookup(&session.workspace.root)?;
-            let dir = workspace.ensure_session_artifact_dir(&sid.id)?;
+            let dir = workspace.resolve_artifact_relative_path(session_relative_path(&sid, ""))?;
             let finished = self
                 .execution_job(&id)
                 .map(|j| j.state.lock().unwrap().finished)
@@ -136,6 +144,9 @@ impl ServiceHost {
             let mut paths = Vec::new();
             if let Some(raw) = &op.raw_output {
                 if let Some(meta) = workspace.get_artifact(raw)? {
+                    if let Some(len) = meta.byte_len {
+                        archived_lengths.insert(workspace.root().join(&meta.relative_path), len);
+                    }
                     paths.push((
                         "native_output",
                         workspace.resolve_artifact_relative_path(&meta.relative_path)?,
@@ -187,7 +198,7 @@ impl ServiceHost {
         let mut items = Vec::new();
         let mut has_more = false;
         for (index, (source, final_path)) in paths.iter().enumerate() {
-            let path = if final_path.is_file() {
+            let path = if finished || final_path.is_file() {
                 final_path.clone()
             } else {
                 let mut part = final_path.as_os_str().to_os_string();
@@ -200,7 +211,7 @@ impl ServiceHost {
             let mut file = match workspace.open_artifact_read(relative) {
                 Ok(file) => file,
                 Err(error) if !path.exists() => {
-                    if finished && !session_stream && !paths.is_empty() {
+                    if finished && (!session_stream || archived_lengths.contains_key(final_path)) {
                         gap = true;
                     }
                     let _ = error;
@@ -209,6 +220,12 @@ impl ServiceHost {
                 Err(error) => return Err(error.into()),
             };
             let committed = file.metadata()?.len();
+            if archived_lengths
+                .get(final_path)
+                .is_some_and(|expected| *expected != committed)
+            {
+                gap = true;
+            }
             let offset = position.offsets[index];
             if offset > committed {
                 gap = true;

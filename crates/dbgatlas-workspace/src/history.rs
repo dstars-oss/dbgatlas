@@ -1,5 +1,5 @@
 use super::*;
-use dbgatlas_model::Session;
+use dbgatlas_model::{Session, SessionRef};
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -146,6 +146,7 @@ impl HistoryStore {
                     )));
                 }
             }
+            tx.execute_batch(include_str!("history_indexes.sql"))?;
             tx.commit()?;
             *slot = Some(db);
         }
@@ -368,6 +369,17 @@ impl Workspace {
     }
 
     pub fn save_session(&self, session: &Session) -> Result<(), WorkspaceError> {
+        self.save_session_with_artifacts(session, &[]).map(|_| ())
+    }
+
+    /// Returns false when a newer snapshot supersedes this one. Its artifacts
+    /// and references are committed together only when the snapshot is accepted.
+    pub fn save_session_with_artifacts(
+        &self,
+        session: &Session,
+        items: &[ArtifactMetadata],
+    ) -> Result<bool, WorkspaceError> {
+        self.validate_artifact_paths(items)?;
         self.history.db(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let registered: String = tx.query_row(
@@ -384,7 +396,8 @@ impl Workspace {
             if previous.as_ref().is_some_and(|old|
                 old.updated_at.unix_millis > session.updated_at.unix_millis ||
                 (old.lifecycle.is_terminal() && !session.lifecycle.is_terminal())
-            ) { return Ok(()); }
+            ) { return Ok(false); }
+            self.insert_artifacts(&tx, items)?;
             let data = serde_json::to_string(session)?;
             let observed=session.updated_at.unix_millis;
             tx.execute(
@@ -409,7 +422,7 @@ impl Workspace {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -526,16 +539,72 @@ impl Workspace {
     pub fn list_command_audit(&self) -> Result<Vec<CommandAuditRecord>, WorkspaceError> {
         self.history.db(|db|records(db,"SELECT audit FROM executions WHERE workspace_id=?1 AND audit IS NOT NULL ORDER BY created,id",[self.wid()]))
     }
-    pub(super) fn save_artifact(&self, metadata: &ArtifactMetadata) -> Result<(), WorkspaceError> {
+    pub fn register_artifacts(&self, items: &[ArtifactMetadata]) -> Result<(), WorkspaceError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.validate_artifact_paths(items)?;
         self.history.db(|db| {
-            let encoded=serde_json::to_string(metadata)?;
-            let n=db.execute("INSERT INTO artifacts(workspace_id,id,producer_session_id,producer_execution_id,record) VALUES(?1,?2,?3,?4,?5)
-                ON CONFLICT(workspace_id,id) DO UPDATE SET record=excluded.record WHERE artifacts.record=excluded.record",
-                params![self.wid(),metadata.artifact_id.id.as_str(),metadata.producer_session_id.as_ref().map(|s|s.id.as_str()),metadata.producer_execution_id.as_ref().map(|s|s.id.as_str()),encoded])?;
-            if n==0 {return Err(WorkspaceError::History("conflicting artifact identity".into()));}
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.insert_artifacts(&tx, items)?;
+            tx.commit()?;
             Ok(())
         })
     }
+
+    fn validate_artifact_paths(&self, items: &[ArtifactMetadata]) -> Result<(), WorkspaceError> {
+        for item in items {
+            self.resolve_artifact_relative_path(&item.relative_path)?;
+        }
+        Ok(())
+    }
+
+    fn insert_artifacts(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        items: &[ArtifactMetadata],
+    ) -> Result<(), WorkspaceError> {
+        for item in items {
+            let mut item = item.clone();
+            if let Some(id) = &item.operation_id {
+                let session: Option<String> = tx
+                    .query_row(
+                        "SELECT session_id FROM executions WHERE workspace_id=?1 AND id=?2",
+                        params![self.wid(), id.id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(session) = session {
+                    let session = SessionRef::new(Id::new(session)?);
+                    if item
+                        .producer_session_id
+                        .as_ref()
+                        .is_some_and(|p| p != &session)
+                        || item.producer_execution_id.as_ref().is_some_and(|p| p != id)
+                    {
+                        return Err(WorkspaceError::InvalidArtifactPath(item.relative_path));
+                    }
+                    item.producer_session_id = Some(session);
+                    item.producer_execution_id = Some(id.clone());
+                }
+            }
+            let changed = tx.execute(
+                    "INSERT INTO artifacts(workspace_id,id,producer_session_id,producer_execution_id,record) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(workspace_id,id) DO UPDATE SET record=excluded.record WHERE artifacts.record=excluded.record",
+                    params![self.wid(),item.artifact_id.id.as_str(),
+                        item.producer_session_id.as_ref().map(|s|s.id.as_str()),
+                        item.producer_execution_id.as_ref().map(|s|s.id.as_str()),serde_json::to_string(&item)?],
+                )?;
+            if changed == 0 {
+                return Err(WorkspaceError::History(
+                    "conflicting artifact identity".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_artifacts(&self) -> Result<Vec<ArtifactMetadata>, WorkspaceError> {
         self.history.db(|db| {
             records(
@@ -557,6 +626,17 @@ impl Workspace {
             )
         })
     }
+    pub fn session_stream_artifacts(
+        &self,
+        session: &SessionRef,
+    ) -> Result<Vec<ArtifactMetadata>, WorkspaceError> {
+        self.history.db(|db| records(db,
+            "SELECT record FROM artifacts WHERE workspace_id=?1 AND producer_session_id=?2
+             AND producer_execution_id IS NULL AND json_extract(record,'$.kind')='debug.session_stream'",
+            params![self.wid(), session.id.as_str()],
+        ))
+    }
+
     pub fn artifact_consumers(&self, id: &ArtifactRef) -> Result<Vec<Session>, WorkspaceError> {
         self.history.db(|db|records(db,"SELECT s.record FROM sessions s WHERE workspace_id=?1 AND EXISTS
             (SELECT 1 FROM json_each(s.record,'$.input_artifacts') a WHERE json_extract(a.value,'$.id')=?2) ORDER BY updated,id",

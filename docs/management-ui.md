@@ -43,8 +43,8 @@ management_enabled = true
 - 与原服务一样信任本机调用者，无用户认证；loopback 和浏览器请求校验不构成本机用户隔离。
 - 会话和时间筛选在 SQLite 内完成，分页后读取本页引用的产物元数据。当前服务掌握的运行态和归档错误优先显示。
 
-## 后续里程碑
+## 故障记录
 
-M3 验证异常退出、文件归档中断和派生索引重建。M1 浏览器验收记录仅适用于其当时版本。
+异常退出后，可按 `unknown` 筛选缺少终态的操作，在详情中查看最后一次已登记的更新。命令结果已知而归档中断时，详情保留执行状态、归档错误和可读的产物。原始输出丢失或长度变化时，预览显示读取错误，产物来源仍可查询。
 
-历史验证见 [M1 管理页验收](management-mvp-validation.md)。M2 见 [中心库验收](management-m2-validation.md)。
+验收记录：[M1 管理页](management-mvp-validation.md)、[M2 中心库](management-m2-validation.md)、[M3 故障恢复](management-m3-validation.md)。

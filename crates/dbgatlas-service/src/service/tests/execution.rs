@@ -385,3 +385,58 @@ fn legacy_deadline_is_rejected_before_acceptance_and_stream_is_bounded() {
     assert_eq!(stream["has_more"], true);
     assert!(stream["next_cursor"].is_string());
 }
+
+#[test]
+fn batch_stops_after_failed_command_with_archive_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = ServiceHost::new(Arc::new(BadEvalWriteSupervisor));
+    let opened = open(&host, temp.path());
+    let result = call(
+        &host,
+        "debug.eval_steps",
+        json!({
+            "session_id":opened["session_id"], "commands":["archive-after-failure",".echo later"],
+            "wait_ms":30000
+        }),
+    )
+    .unwrap();
+    let observed = &result["execution"];
+    assert_eq!(observed["status"], "failed");
+    assert_eq!(observed["output_complete"], false);
+    assert!(
+        observed["output_error"]
+            .as_str()
+            .unwrap()
+            .contains("archive interrupted")
+    );
+    assert_eq!(observed["batch_result"]["unexecuted_steps"], json!([1]));
+}
+
+#[test]
+fn closed_session_reports_missing_or_truncated_archived_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = ServiceHost::with_mock_workers();
+    let opened = open(&host, temp.path());
+    let sid = &opened["session_id"];
+    let stream = temp
+        .path()
+        .join(INTERNAL_WORKSPACE_DIR)
+        .join("artifacts/sessions")
+        .join(sid["id"].as_str().unwrap())
+        .join("session-output.log");
+    fs::write(&stream, b"archived output").unwrap();
+    call(
+        &host,
+        "session.close",
+        json!({"session_id":sid,"wait_ms":30000}),
+    )
+    .unwrap();
+    let read = || call(&host, "session.read", json!({"session_id":sid})).unwrap();
+    assert_eq!(read()["complete"], true);
+    fs::write(&stream, b"arc").unwrap();
+    assert_eq!(read()["gap"], true);
+    fs::remove_file(&stream).unwrap();
+    let missing = read();
+    assert_eq!(missing["gap"], true);
+    assert_eq!(missing["complete"], false);
+}

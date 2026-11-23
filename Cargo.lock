@@ -250,6 +250,7 @@ dependencies = [
  "dbgatlas-runtime",
  "dbgatlas-worker-protocol",
  "dbgatlas-workspace",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

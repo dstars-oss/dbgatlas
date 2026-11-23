@@ -593,19 +593,24 @@ impl ServiceHost {
                     .operations
                     .get_mut(job.scope.operation_id.id.as_str())
                     .unwrap();
+                op.details
+                    .output_error
+                    .get_or_insert_with(|| "only partial command output was archived".into());
                 op.raw_output = Some(artifact.clone());
                 op.artifacts.push(artifact);
             }
         }
         if matches!(job.action.as_str(), "session.close" | "session.kill") {
-            let summary = self
-                .lock_state()?
+            // Close and kill can finalize concurrently for the same session.
+            // Keep discovery and publication under the same session-state lock.
+            let mut state = self.lock_state()?;
+            let session = state
                 .summaries
-                .get(job.scope.session_id.id.as_str())
-                .cloned()
+                .get_mut(job.scope.session_id.id.as_str())
                 .unwrap();
-            if summary.cleanup.complete && summary.lifecycle.is_terminal() {
-                let existing = workspace.list_artifacts()?;
+            if session.cleanup.complete && session.lifecycle.is_terminal() {
+                let existing = workspace.session_stream_artifacts(&job.scope.session_id)?;
+                let mut new_streams = Vec::new();
                 let mut references = Vec::new();
                 for name in [
                     "session-output.log",
@@ -617,11 +622,12 @@ impl ServiceHost {
                         continue;
                     }
                     let relative = path.strip_prefix(workspace.root()).unwrap().to_path_buf();
-                    if existing.iter().any(|a| a.relative_path == relative) {
+                    if let Some(saved) = existing.iter().find(|a| a.relative_path == relative) {
+                        references.push(saved.artifact_id.clone());
                         continue;
                     }
                     let artifact = next_artifact_ref();
-                    workspace.register_artifact(&ArtifactMetadata {
+                    new_streams.push(ArtifactMetadata {
                         artifact_id: artifact.clone(),
                         kind: "debug.session_stream".into(),
                         relative_path: relative,
@@ -633,16 +639,21 @@ impl ServiceHost {
                         description: Some(
                             "Asynchronous session output; not attributed to an execution".into(),
                         ),
-                    })?;
+                    });
                     references.push(artifact);
                 }
-                let mut state = self.lock_state()?;
-                let session = state
-                    .summaries
-                    .get_mut(job.scope.session_id.id.as_str())
-                    .unwrap();
-                session.artifacts.extend(references);
-                self.persist_session(session)?;
+                let mut archived = session.clone();
+                for id in references {
+                    if !archived.artifacts.contains(&id) {
+                        archived.artifacts.push(id);
+                    }
+                }
+                if !workspace.save_session_with_artifacts(&archived, &new_streams)? {
+                    return Err(ServiceError::Worker(
+                        "session stream archive superseded by a newer session snapshot".into(),
+                    ));
+                }
+                *session = archived;
             }
         }
         Ok(())
