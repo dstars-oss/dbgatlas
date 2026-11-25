@@ -13,6 +13,39 @@ impl PipeStream {
     pub fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
     }
+
+    #[cfg(windows)]
+    pub fn verify_peer_pid(&self, expected: u32, peer_is_server: bool) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::{
+            GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+        };
+
+        let get_pid = if peer_is_server {
+            GetNamedPipeServerProcessId
+        } else {
+            GetNamedPipeClientProcessId
+        };
+        let mut actual = 0;
+        if unsafe { get_pid(self.as_raw_handle() as _, &mut actual) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worker lifetime pipe peer PID mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn verify_peer_pid(&self, _expected: u32, _peer_is_server: bool) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "worker lifetime pipes require Windows",
+        ))
+    }
 }
 
 #[cfg(windows)]

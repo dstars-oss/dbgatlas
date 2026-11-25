@@ -15,9 +15,15 @@ flowchart TB
   TTD --> RECORDER[身份 helper / recorder / stop helper]
 ```
 
-活动会话与主 worker 一对一固定绑定。辅助进程不成为新的主 worker。一个 worker 退出后不能通过替换进程延续原会话；历史仍可查询。当前三条路径复用既有 worker 二进制及 v9 本机命名管道协议，不新增独立服务。
+活动会话与主 worker 一对一固定绑定。辅助进程不成为新的主 worker。一个 worker 退出后不能通过替换进程延续原会话；历史仍可查询。DbgEng、ETW 和 TTD 录制复用同一 worker 二进制和 v9 JSONL 消息。
 
 控制服务保存公共会话摘要和本机运行注册表，负责并发准入、操作记录与工作区最终产物登记。执行侧解析工具路径、持有 native 对象、执行后端动作并返回受控输出声明。公共模型不保存句柄、token 或管道。
+
+## 本机通信
+
+控制服务为每个 worker 在 `127.0.0.1` 上分配两个临时端口。命令、响应和事件使用一条 TCP 连接，中断和取消使用另一条。服务与 worker 在存活管道上分别核对已启动子进程的 PID 与服务 PID，再通过管道交付端口和每条连接各自的一次性握手凭据。服务接受对应的 worker 后释放监听端口，已建立连接继续处理 JSONL 消息。
+
+存活管道继续由本机 worker watchdog 监督。启动参数和握手由同批发布的 `dbgatlas.exe` 与 `dbgatlas-worker.exe` 共同提供。远端节点接入时，由执行节点在本机监管 worker 和持有执行结果，控制端与节点之间的断线、重连和结果核对使用独立的远端连接。
 
 ## 所有权和处置
 
@@ -44,7 +50,7 @@ TTD helper 在控制方登记自身后才允许启动 recorder；recorder 暂停
 
 关闭：停止接受普通操作 → 协调当前执行 → detach 或录制停止 → 整理输出、释放目标归属 → 退出 worker 并确认 → 更新关闭操作和公共摘要。忙时普通关闭可返回明确 busy；服务退出在限定时间内协调并按策略收尾。
 
-客户端 HTTP/MCP 断开不销毁会话。服务与 worker 的 RPC 通道错误、lifetime pipe 断开和 watchdog 是内部进程生命周期事件，不等同于客户端离开。worker 主循环异常退出和 watchdog 都走异常清理，不能依赖线程竞态恰好先触发某条路径。
+客户端 HTTP/MCP 断开不销毁会话。服务与 worker 的命令连接失效会进入关闭流程。存活管道断开或心跳超时触发 watchdog 异常清理。两类内部事件分别更新会话和执行状态。
 
 ## 录制资源
 
@@ -56,8 +62,8 @@ CPU sampling 和 TTD 的并发额度由控制服务统一管理，不能因多�
 
 ## 交互与后续范围
 
-普通操作使用每会话请求锁并在忙时拒绝，不增加命令队列。状态摘要和强制结束独立于此锁。3B 已将 DbgEng Execute/WaitForEvent 固定在所有者线程；控制 pipe 投递带代次的 ACTIVE/PASSIVE/EXIT，业务 pipe 独立分发 response/event。控制请求不获取业务请求锁，也不自动升级为 kill。3C 服务层已接管任务生命周期和有限等待，MCP 协议/工具列表与 CLI 收敛留在 3D。
+普通操作使用每会话请求锁并在忙时拒绝，不增加命令队列。状态摘要和强制结束独立于此锁。DbgEng Execute/WaitForEvent 固定在所有者线程。独立控制连接投递带运行代次的中断和按执行 ID 定位的取消，关闭沿用所有者线程的 EXIT 唤醒。控制请求不获取业务请求锁，也不自动升级为 kill。服务负责任务生命周期和有限等待。
 
 目标运行时所有者持续 WaitForEvent(INFINITE)。关闭用 EXIT 唤醒；E_PENDING 后不查询线程/栈帧，也不将引擎 BREAK 当成目标停止，随后 detach。异步输出写 session-output.log，缓存事件有界并记录 gap，事件与 HRESULT 分别留在 engine-events.jsonl / engine-results.jsonl；3C 的 execution.read / session.read 已提供有界公共游标读取。
 
-当前 debug 显式执行超时仍可能杀 worker，并使会话失败、原操作结果 unknown；这不是“只停止本次等待”。远端传输在迭代 6 实现；本轮不承诺服务重启恢复现场、worker 池、迁移或真实既有调试器接入。
+客户端 `wait_ms` 到期后可继续查询原执行。执行结果无法核实的失联场景记为 `unknown`。迭代 6 后续实现远端节点接入和结果核对，范围见 [迭代计划](../PLAN.md)。

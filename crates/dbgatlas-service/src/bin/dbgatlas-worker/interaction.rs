@@ -255,13 +255,14 @@ fn start_events(
 pub(super) fn run(
     args: WorkerArgs,
     mut worker: WorkerState,
-    pipe: PipeStream,
-    mut control_pipe: PipeStream,
+    commands: TcpStream,
+    mut control: TcpStream,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let shared = worker.interaction.clone();
     let (output, outgoing) = mpsc::sync_channel::<Outgoing>(64);
-    let mut writer = pipe.try_clone()?;
-    let mut pipe = std::io::BufReader::new(pipe);
+    let mut writer = commands.try_clone()?;
+    let mut commands = std::io::BufReader::new(commands);
+    let mut control_reader = std::io::BufReader::new(control.try_clone()?);
     let writer_state = shared.clone();
     let writer_thread = thread::spawn(move || {
         for (frame, ack) in outgoing {
@@ -287,7 +288,7 @@ pub(super) fn run(
     let reader_output = output.clone();
     let session_id = args.session_id.clone();
     thread::spawn(move || {
-        while let Ok(line) = read_jsonl_line(&mut pipe) {
+        while let Ok(line) = read_jsonl_line(&mut commands) {
             let Ok(request) = decode_jsonl::<WorkerRequest>(&line) else {
                 break;
             };
@@ -341,7 +342,7 @@ pub(super) fn run(
     let control_state = shared.clone();
     let session_id = args.session_id.clone();
     thread::spawn(move || {
-        while let Ok(line) = read_jsonl_line(&mut control_pipe) {
+        while let Ok(line) = read_jsonl_line(&mut control_reader) {
             let Ok(request) = decode_jsonl::<WorkerControlRequest>(&line) else {
                 break;
             };
@@ -349,11 +350,7 @@ pub(super) fn run(
             let Ok(line) = encode_jsonl(&WorkerEnvelope::new(request.request_id, response)) else {
                 break;
             };
-            if control_pipe
-                .write_all(line.as_bytes())
-                .and_then(|_| control_pipe.flush())
-                .is_err()
-            {
+            if control.write_all(line.as_bytes()).is_err() {
                 break;
             }
         }

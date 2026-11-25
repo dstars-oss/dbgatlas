@@ -10,7 +10,7 @@
 | Management UI | Separate loopback listener (default 7332), read-only workspace/session/operation views and bounded Artifact text reads; embedded assets | [management.rs](../crates/dbgatlas-service/src/service/management.rs), [UI scope](management-ui.md) |
 | API inventory | One method registry supplies RPC routes and MCP tools | [method_registry.rs](../crates/dbgatlas-service/src/method_registry.rs) |
 | Sessions and executions | Service-owned accepted tasks, finite waits, same-instance deduplication, canonical session.* / execution.* with legacy aliases | [execution.rs](../crates/dbgatlas-service/src/service/execution.rs) |
-| Debug execution | Per-session engine owner, named-pipe JSONL v9 response/event dispatch and independent control pipe; epoch-checked interrupt/cancel, file/launch targets and explicit invasive/noninvasive attach | [worker protocol](../crates/dbgatlas-worker-protocol/src/lib.rs), [host_debug.rs](../crates/dbgatlas-service/src/service/host_debug.rs) |
+| Debug execution | Per-session engine owner, loopback TCP JSONL v9 commands/events and an independent control connection; the Windows lifetime pipe handles startup and process monitoring; epoch-checked interrupt/cancel, file/launch targets and explicit invasive/noninvasive attach | [worker transport model](worker-model.md), [host_debug.rs](../crates/dbgatlas-service/src/service/host_debug.rs) |
 | Command output | Raw command previews, live/final UTF-8 cursor reads and separate session streams; full files retain session/execution producer attribution | [output_read.rs](../crates/dbgatlas-service/src/service/output_read.rs) |
 | ETW | Dedicated recording worker owns NativeEtwController, native session and real-time consumer; service owns admission and final artifact registration | [host_recording.rs](../crates/dbgatlas-service/src/service/host_recording.rs) |
 | TTD recording | Dedicated worker runs identity helpers, recorder and stop tools; helper ownership handshake and Job protect process cleanup | [recording_support.rs](../crates/dbgatlas-service/src/service/recording_support.rs) |
@@ -63,3 +63,5 @@ Iteration 2 evidence and explicit untested paths are recorded in [iteration-2-va
 [M3 validation](management-m3-validation.md) covers process termination during native execution, interrupted output archival, missing and truncated output, recovery of six secondary indexes, and installed MCP, CLI and browser checks.
 
 Windows user crash-dump snapshots omit the optional scope frame index so opening and observing the session do not trigger stack symbol lookup. [Installed regression evidence](management-m3-validation.md) includes same-file timings and a cold symbol-store check.
+
+[Iteration 6 local TCP validation](iteration-6-local-validation.md) records both established loopback connections, independent cancel/interrupt during live debugging, and installed Dump, ETW and TTD smoke results.

@@ -1,14 +1,6 @@
 use super::*;
 
-pub(super) fn unique_pipe_name(session_id: &SessionRef) -> String {
-    unique_worker_pipe_name(session_id, "rpc")
-}
-
 pub(super) fn unique_lifetime_pipe_name(session_id: &SessionRef) -> String {
-    unique_worker_pipe_name(session_id, "life")
-}
-
-pub(super) fn unique_worker_pipe_name(session_id: &SessionRef, purpose: &str) -> String {
     let counter = WORKER_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16,7 +8,7 @@ pub(super) fn unique_worker_pipe_name(session_id: &SessionRef, purpose: &str) ->
         .unwrap_or(0)
         ^ counter as u128;
     format!(
-        r"\\.\pipe\dbgatlas-{purpose}-{}-{}-{nonce:x}",
+        r"\\.\pipe\dbgatlas-life-{}-{}-{nonce:x}",
         std::process::id(),
         session_id.id.as_str()
     )
@@ -460,13 +452,12 @@ pub(super) fn cleanup_windbg_runtime_update_dirs(
 
 pub(super) fn spawn_worker_process(
     worker_exe: &Path,
-    pipe_name: &str,
     lifetime_pipe_name: &str,
     session_id: &str,
     identity: &WorkerIdentity,
     dbgeng_dirs: &[PathBuf],
 ) -> Result<WorkerProcess, ServiceError> {
-    let args = worker_process_args(pipe_name, lifetime_pipe_name, session_id, dbgeng_dirs);
+    let args = worker_process_args(lifetime_pipe_name, session_id, dbgeng_dirs);
     match identity {
         WorkerIdentity::ActiveInteractiveUser => {
             spawn_active_interactive_worker_process(worker_exe, &args)
@@ -478,18 +469,15 @@ pub(super) fn spawn_worker_process(
 }
 
 pub(super) fn worker_process_args(
-    pipe_name: &str,
     lifetime_pipe_name: &str,
     session_id: &str,
     dbgeng_dirs: &[PathBuf],
 ) -> Vec<String> {
     let mut args = vec![
-        "--pipe".to_string(),
-        pipe_name.to_string(),
-        "--control-pipe".to_string(),
-        format!("{pipe_name}-control"),
         "--lifetime-pipe".to_string(),
         lifetime_pipe_name.to_string(),
+        "--service-pid".to_string(),
+        std::process::id().to_string(),
         "--session-id".to_string(),
         session_id.to_string(),
     ];

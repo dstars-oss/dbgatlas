@@ -1,159 +1,58 @@
 use super::*;
-
-pub(super) struct WorkerTransport {
-    pub(super) snapshot: Arc<Mutex<Option<dbgatlas_worker_protocol::WorkerSnapshot>>>,
-    pub(super) file: PipeStream,
-}
+use crate::worker_tcp::{DeadlineReader, read_jsonl_line};
 
 pub(super) struct WorkerPipeServer {
     #[cfg(windows)]
-    pub(super) handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-impl WorkerTransport {
-    pub(super) fn create_server(pipe_name: &str) -> Result<WorkerPipeServer, ServiceError> {
-        create_worker_pipe_server(pipe_name)
-    }
-
-    pub(super) fn into_file(self) -> PipeStream {
-        self.file
-    }
-
-    pub(super) fn control(
-        &mut self,
-        request: dbgatlas_worker_protocol::WorkerControlRequest,
-    ) -> Result<dbgatlas_worker_protocol::WorkerControlResponse, ServiceError> {
-        let id = next_worker_request_id();
-        let line = encode_jsonl(&WorkerEnvelope::new(id.clone(), request))?;
-        self.file.write_all(line.as_bytes())?;
-        self.file.flush()?;
-        let line = read_jsonl_line_with_timeout(&mut self.file, Duration::from_secs(3))?;
-        let response: WorkerEnvelope<dbgatlas_worker_protocol::WorkerControlResponse> =
-            decode_jsonl(&line)?;
-        if response.request_id != id {
-            return Err(ServiceError::Worker("control response id mismatch".into()));
-        }
-        Ok(response.message)
-    }
+    handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
 impl WorkerPipeServer {
-    pub(super) fn connect(self, timeout_ms: u64) -> Result<WorkerTransport, ServiceError> {
+    pub(super) fn create(pipe_name: &str) -> Result<Self, ServiceError> {
+        create_worker_pipe_server(pipe_name)
+    }
+
+    pub(super) fn connect(self, timeout_ms: u64) -> Result<PipeStream, ServiceError> {
         connect_worker_pipe_server(self, timeout_ms)
     }
 }
 
 pub(super) fn next_worker_request_id() -> String {
-    let count = WORKER_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("worker-req-{}-{count}", Timestamp::now().unix_millis)
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "worker-request-{}",
+        NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
-pub(super) fn read_jsonl_line(reader: &mut impl Read) -> Result<String, ServiceError> {
-    let mut bytes = Vec::new();
-    loop {
-        let mut byte = [0u8; 1];
-        let read = reader.read(&mut byte)?;
-        if read == 0 {
-            return Err(ServiceError::Worker(
-                "worker pipe closed before response".to_string(),
-            ));
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-        if bytes.len() > MAX_WORKER_RESPONSE_LINE_BYTES {
-            discard_jsonl_line_tail(reader)?;
-            return Err(ServiceError::Worker(
-                "worker response line is too large".to_string(),
-            ));
-        }
+pub(super) fn request_worker_control(
+    stream: &mut TcpStream,
+    request: dbgatlas_worker_protocol::WorkerControlRequest,
+) -> Result<dbgatlas_worker_protocol::WorkerControlResponse, ServiceError> {
+    let request_id = next_worker_request_id();
+    let outgoing = encode_jsonl(&WorkerEnvelope::new(&request_id, request))?;
+    let timeout = Duration::from_secs(3);
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(outgoing.as_bytes())?;
+    let line = read_jsonl_line(&mut BufReader::new(DeadlineReader { stream, deadline }))?;
+    let incoming = decode_jsonl::<dbgatlas_worker_protocol::WorkerControlResponse>(&line)?;
+    if incoming.request_id != request_id {
+        return Err(ServiceError::Worker(
+            "worker control response ID mismatch".into(),
+        ));
     }
-    String::from_utf8(bytes).map_err(|error| ServiceError::Worker(error.to_string()))
-}
-
-#[cfg(windows)]
-pub(super) fn read_jsonl_line_with_timeout(
-    reader: &mut PipeStream,
-    timeout: Duration,
-) -> Result<String, ServiceError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-
-    let started = Instant::now();
-    let mut bytes = Vec::new();
-    loop {
-        let mut available = 0;
-        let ok = unsafe {
-            PeekNamedPipe(
-                reader.as_raw_handle() as _,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        if available == 0 {
-            if started.elapsed() >= timeout {
-                return Err(ServiceError::Worker(format!(
-                    "timed out waiting for worker response after {} ms",
-                    timeout.as_millis()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-
-        let mut byte = [0u8; 1];
-        let read = reader.read(&mut byte)?;
-        if read == 0 {
-            return Err(ServiceError::Worker(
-                "worker pipe closed before response".to_string(),
-            ));
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            return String::from_utf8(bytes)
-                .map_err(|error| ServiceError::Worker(error.to_string()));
-        }
-        if bytes.len() > MAX_WORKER_RESPONSE_LINE_BYTES {
-            discard_jsonl_line_tail(reader)?;
-            return Err(ServiceError::Worker(
-                "worker response line is too large".to_string(),
-            ));
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub(super) fn read_jsonl_line_with_timeout(
-    reader: &mut PipeStream,
-    _timeout: Duration,
-) -> Result<String, ServiceError> {
-    read_jsonl_line(reader)
-}
-
-pub(super) fn discard_jsonl_line_tail(reader: &mut impl Read) -> Result<(), ServiceError> {
-    let mut byte = [0u8; 1];
-    loop {
-        let read = reader.read(&mut byte)?;
-        if read == 0 || byte[0] == b'\n' {
-            return Ok(());
-        }
-    }
+    Ok(incoming.message)
 }
 
 #[cfg(windows)]
 pub(super) fn create_worker_pipe_server(pipe_name: &str) -> Result<WorkerPipeServer, ServiceError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let wide_name: Vec<u16> = std::ffi::OsStr::new(pipe_name)
@@ -164,9 +63,9 @@ pub(super) fn create_worker_pipe_server(pipe_name: &str) -> Result<WorkerPipeSer
     let handle = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
             64 * 1024,
             64 * 1024,
             0,
@@ -252,7 +151,7 @@ pub(super) fn create_worker_pipe_server(
 pub(super) fn connect_worker_pipe_server(
     server: WorkerPipeServer,
     timeout_ms: u64,
-) -> Result<WorkerTransport, ServiceError> {
+) -> Result<PipeStream, ServiceError> {
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, WAIT_OBJECT_0,
@@ -321,17 +220,14 @@ pub(super) fn connect_worker_pipe_server(
     let handle = server.handle;
     std::mem::forget(server);
     let file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
-    Ok(WorkerTransport {
-        file: PipeStream::from_file(file),
-        snapshot: Arc::new(Mutex::new(None)),
-    })
+    Ok(PipeStream::from_file(file))
 }
 
 #[cfg(not(windows))]
 pub(super) fn connect_worker_pipe_server(
     _server: WorkerPipeServer,
     _timeout_ms: u64,
-) -> Result<WorkerTransport, ServiceError> {
+) -> Result<PipeStream, ServiceError> {
     Err(ServiceError::WorkerTransportUnsupported)
 }
 

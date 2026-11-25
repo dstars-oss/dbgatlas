@@ -1,4 +1,5 @@
 use super::*;
+use crate::worker_tcp::read_jsonl_line;
 use dbgatlas_worker_protocol::WorkerMessage;
 use std::sync::mpsc::{self, SyncSender};
 
@@ -7,31 +8,23 @@ type PendingResponse = Result<WorkerEnvelope<WorkerResponse>, String>;
 /// One reader drains responses and observations for the entire worker lifetime.
 /// No lock is held while a caller waits for its response.
 pub(super) struct WorkerConnection {
-    writer: Mutex<PipeStream>,
+    writer: Mutex<TcpStream>,
     pending: Arc<Mutex<HashMap<String, SyncSender<PendingResponse>>>>,
     closed: Arc<AtomicBool>,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn late_responses_events_and_eof_are_dispatched_independently() {
-        let session = SessionRef::new(Id::new("pipe-dispatch-test").unwrap());
-        let name = unique_pipe_name(&session);
-        let server = WorkerTransport::create_server(&name).unwrap();
-        let client_name = name.clone();
+        let session = SessionRef::new(Id::new("tcp-dispatch-test").unwrap());
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
         let client = std::thread::spawn(move || {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
-                .open(client_name)
-                .unwrap();
-            let mut writer = PipeStream::from_file(file);
-            let mut reader = std::io::BufReader::new(writer.try_clone().unwrap());
+            let mut writer = TcpStream::connect(address).unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
             let first =
                 decode_jsonl::<WorkerRequest>(&read_jsonl_line(&mut reader).unwrap()).unwrap();
             // A successor must be writable while the dedicated reader is pending.
@@ -67,13 +60,13 @@ mod tests {
             // Closing with another request outstanding must unblock its caller.
             read_jsonl_line(&mut reader).unwrap();
         });
-        let transport = server.connect(3000).unwrap();
-        let snapshot = transport.snapshot.clone();
-        let connection = WorkerConnection::start(transport).unwrap();
+        let (stream, _) = server.accept().unwrap();
+        let snapshot = Arc::new(Mutex::new(None));
+        let connection = WorkerConnection::start(stream, snapshot.clone()).unwrap();
         let worker = WorkerHandle {
-            worker_id: Id::new("pipe-test-worker").unwrap(),
+            worker_id: Id::new("tcp-test-worker").unwrap(),
             session_id: session.clone(),
-            pipe_name: name,
+            pipe_name: String::new(),
             identity: WorkerIdentity::CurrentUserDevMode,
         };
         let request = || WorkerRequest::CloseSession {
@@ -101,15 +94,17 @@ mod tests {
 }
 
 impl WorkerConnection {
-    pub(super) fn start(transport: WorkerTransport) -> Result<Self, ServiceError> {
-        let mut reader = std::io::BufReader::new(transport.file.try_clone()?);
+    pub(super) fn start(
+        stream: TcpStream,
+        snapshot: Arc<Mutex<Option<dbgatlas_worker_protocol::WorkerSnapshot>>>,
+    ) -> Result<Self, ServiceError> {
+        let mut reader = BufReader::new(stream.try_clone()?);
         let pending = Arc::new(Mutex::new(
             HashMap::<String, SyncSender<PendingResponse>>::new(),
         ));
         let closed = Arc::new(AtomicBool::new(false));
         let requests = pending.clone();
         let reader_closed = closed.clone();
-        let snapshot = transport.snapshot;
         std::thread::spawn(move || {
             let result = (|| -> Result<(), ServiceError> {
                 loop {
@@ -145,6 +140,7 @@ impl WorkerConnection {
                 }
             })();
             reader_closed.store(true, Ordering::SeqCst);
+            let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
             let reason = result
                 .err()
                 .map(|e| e.to_string())
@@ -156,7 +152,7 @@ impl WorkerConnection {
             }
         });
         Ok(Self {
-            writer: Mutex::new(transport.file),
+            writer: Mutex::new(stream),
             pending,
             closed,
         })
@@ -191,8 +187,11 @@ impl WorkerConnection {
                     .writer
                     .lock()
                     .map_err(|_| ServiceError::Worker("worker writer poisoned".into()))?;
-                writer.write_all(line.as_bytes())?;
-                writer.flush()?;
+                if let Err(error) = writer.write_all(line.as_bytes()) {
+                    // A partial frame makes the stream unsafe for the next request.
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return Err(error.into());
+                }
             }
             let response = match timeout {
                 Some(timeout) => receiver.recv_timeout(timeout).map_err(|e| {
@@ -220,5 +219,15 @@ impl WorkerConnection {
             started.elapsed(),
         );
         result
+    }
+}
+
+impl Drop for WorkerConnection {
+    fn drop(&mut self) {
+        let stream = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 }

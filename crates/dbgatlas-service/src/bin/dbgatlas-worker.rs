@@ -7,12 +7,14 @@ use dbgatlas_model::{
 };
 use dbgatlas_runtime::RuntimeConfig;
 use dbgatlas_service::pipe_io::PipeStream;
+use dbgatlas_service::worker_tcp::{WorkerTcpBootstrap, read_jsonl_line};
 use dbgatlas_worker_protocol::{
     WorkerArtifactRole, WorkerArtifactWrite, WorkerEnvelope, WorkerRequest, WorkerResponse,
     decode_jsonl, encode_jsonl,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,21 +41,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let args = WorkerArgs::parse()?;
-    let pipe = open_pipe(&args.pipe)?;
-    let lifetime_pipe = open_pipe(&args.lifetime_pipe)?;
-    let control_pipe = open_pipe(&args.control_pipe)?;
+    let mut lifetime_pipe = open_pipe(&args.lifetime_pipe)?;
+    lifetime_pipe.verify_peer_pid(args.service_pid, true)?;
+    let bootstrap: WorkerTcpBootstrap = serde_json::from_str(&read_lifetime_line_with_timeout(
+        &mut lifetime_pipe,
+        LIFETIME_WATCHDOG_TIMEOUT,
+    )?)?;
+    let (commands, control) = bootstrap.connect(Instant::now() + LIFETIME_WATCHDOG_TIMEOUT)?;
     let ownership_file = std::sync::Arc::new(std::sync::Mutex::new(None));
     let _watchdog = start_lifetime_watchdog(lifetime_pipe, ownership_file.clone());
     let mut state = WorkerState::new(args.session_id.clone(), args.dbgeng_dirs.clone());
     state.ownership_file = ownership_file;
-    interaction::run(args, state, pipe, control_pipe)
+    interaction::run(args, state, commands, control)
 }
 
 #[derive(Debug)]
 struct WorkerArgs {
-    pipe: String,
-    control_pipe: String,
     lifetime_pipe: String,
+    service_pid: u32,
     session_id: String,
     dbgeng_dirs: Vec<PathBuf>,
 }
@@ -68,16 +73,21 @@ impl WorkerArgs {
         I: IntoIterator<Item = String>,
     {
         let mut args = args.into_iter();
-        let mut pipe = None;
         let mut lifetime_pipe = None;
-        let mut control_pipe = None;
+        let mut service_pid = None;
         let mut session_id = None;
         let mut dbgeng_dirs = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--pipe" => pipe = args.next(),
                 "--lifetime-pipe" => lifetime_pipe = args.next(),
-                "--control-pipe" => control_pipe = args.next(),
+                "--service-pid" => {
+                    service_pid = Some(
+                        args.next()
+                            .ok_or("missing --service-pid value")?
+                            .parse()
+                            .map_err(|_| "invalid --service-pid")?,
+                    );
+                }
                 "--session-id" => session_id = args.next(),
                 "--dbgeng-dir" => {
                     dbgeng_dirs.push(
@@ -90,9 +100,10 @@ impl WorkerArgs {
             }
         }
         Ok(Self {
-            pipe: pipe.ok_or_else(|| "missing --pipe".to_string())?,
             lifetime_pipe: lifetime_pipe.ok_or_else(|| "missing --lifetime-pipe".to_string())?,
-            control_pipe: control_pipe.ok_or_else(|| "missing --control-pipe".to_string())?,
+            service_pid: service_pid
+                .filter(|pid| *pid > 0)
+                .ok_or("missing or zero --service-pid")?,
             session_id: session_id.ok_or_else(|| "missing --session-id".to_string())?,
             dbgeng_dirs,
         })
@@ -183,10 +194,13 @@ fn read_lifetime_line_with_timeout(
 
 #[cfg(not(windows))]
 fn read_lifetime_line_with_timeout(
-    reader: &mut PipeStream,
+    _reader: &mut PipeStream,
     _timeout: Duration,
 ) -> Result<String, std::io::Error> {
-    read_jsonl_line(reader)
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "worker lifetime pipes require Windows",
+    ))
 }
 
 struct WorkerState {
@@ -738,41 +752,17 @@ fn append_event(path: &Path, event: &serde_json::Value) -> Result<(), std::io::E
     file.write_all(b"\n")
 }
 
-fn read_jsonl_line(reader: &mut impl Read) -> Result<String, std::io::Error> {
-    let mut bytes = Vec::new();
-    loop {
-        let mut byte = [0u8; 1];
-        let read = reader.read(&mut byte)?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "pipe closed before request",
-            ));
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-        if bytes.len() > 1024 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request line is too large",
-            ));
-        }
-    }
-    String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
 #[cfg(windows)]
 fn open_pipe(pipe_name: &str) -> Result<PipeStream, std::io::Error> {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
     let mut last_error = None;
     for _ in 0..50 {
         match OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(pipe_name)
         {
             Ok(file) => return Ok(PipeStream::from_file(file)),
@@ -823,8 +813,8 @@ mod tests {
     #[test]
     fn worker_args_require_lifetime_pipe() {
         let error = WorkerArgs::parse_from(vec![
-            "--pipe".to_string(),
-            r"\\.\pipe\dbgatlas-rpc-test".to_string(),
+            "--service-pid".to_string(),
+            "123".to_string(),
             "--session-id".to_string(),
             "session-001".to_string(),
         ])
@@ -836,10 +826,8 @@ mod tests {
     #[test]
     fn worker_args_accept_lifetime_pipe() {
         let args = WorkerArgs::parse_from(vec![
-            "--control-pipe".to_string(),
-            r"\\.\pipe\dbgatlas-control-test".to_string(),
-            "--pipe".to_string(),
-            r"\\.\pipe\dbgatlas-rpc-test".to_string(),
+            "--service-pid".to_string(),
+            "123".to_string(),
             "--lifetime-pipe".to_string(),
             r"\\.\pipe\dbgatlas-life-test".to_string(),
             "--session-id".to_string(),
@@ -847,7 +835,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(args.pipe, r"\\.\pipe\dbgatlas-rpc-test");
+        assert_eq!(args.service_pid, 123);
         assert_eq!(args.lifetime_pipe, r"\\.\pipe\dbgatlas-life-test");
         assert_eq!(args.session_id, "session-001");
     }
