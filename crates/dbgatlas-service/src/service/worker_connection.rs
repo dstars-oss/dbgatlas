@@ -66,7 +66,6 @@ mod tests {
         let worker = WorkerHandle {
             worker_id: Id::new("tcp-test-worker").unwrap(),
             session_id: session.clone(),
-            pipe_name: String::new(),
             identity: WorkerIdentity::CurrentUserDevMode,
         };
         let request = || WorkerRequest::CloseSession {

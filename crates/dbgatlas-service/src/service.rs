@@ -1,5 +1,4 @@
-use crate::pipe_io::PipeStream;
-use crate::worker_tcp::{WorkerTcpBootstrap, WorkerTcpListener};
+use crate::worker_tcp::{WORKER_HEARTBEAT, WorkerTcpListener};
 use dbgatlas_debug::{
     AddSymbolsRequest, CreateDebugSession, DebugCommandResult, DebugMemoryResult,
     DebugSessionState, DebugTarget, EvalDebugCommand, ReadMemoryRequest,
@@ -90,7 +89,6 @@ pub const WINDOWS_SERVICE_REQUIRED_PAYLOAD_FILES: &[&str] = &[
 ];
 const TTD_COMMAND_HELPER_ERROR_PREFIX: &str = "dbgatlas TTD command helper error:";
 
-static WORKER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 static SERVICE_INSTALL_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone, Debug)]
@@ -517,8 +515,6 @@ pub enum WorkerIdentity {
 pub struct WorkerHandle {
     pub worker_id: Id,
     pub session_id: SessionRef,
-    /// Local lifetime and startup pipe. Worker requests use TCP.
-    pub pipe_name: String,
     pub identity: WorkerIdentity,
 }
 
@@ -755,7 +751,6 @@ impl WorkerSupervisor for MockWorkerSupervisor {
         .expect("generated worker ids are valid");
         Ok(WorkerHandle {
             worker_id,
-            pipe_name: format!(r"\\.\pipe\dbgatlas-{}", request.session_id.id.as_str()),
             session_id: request.session_id,
             identity: request.identity.unwrap_or_else(|| self.identity.clone()),
         })
@@ -870,14 +865,14 @@ struct WorkerLifetime {
 }
 
 impl WorkerLifetime {
-    fn start(worker_id: &Id, session_id: &SessionRef, mut pipe: PipeStream) -> Self {
+    fn start(worker_id: &Id, session_id: &SessionRef, mut stream: TcpStream) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let worker_id = worker_id.as_str().to_string();
         let session_id = session_id.id.as_str().to_string();
         let join = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
-                if let Err(error) = pipe.write_all(b"tick\n") {
+                if let Err(error) = stream.write_all(&[WORKER_HEARTBEAT]) {
                     append_service_diagnostic_log(&format!(
                         "worker_lifetime_heartbeat_stopped worker_id={} session_id={} error={}",
                         sanitize_log_value(&worker_id),
@@ -1011,6 +1006,9 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
     }
 
     fn create_worker(&self, request: WorkerCreateRequest) -> Result<WorkerHandle, ServiceError> {
+        if !cfg!(windows) {
+            return Err(ServiceError::WorkerTransportUnsupported);
+        }
         let started = Instant::now();
         let worker_id = Id::new(format!(
             "worker-{}-{}",
@@ -1018,7 +1016,6 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
             next_operation_ref().id
         ))
         .expect("generated worker ids are valid");
-        let lifetime_pipe_name = unique_lifetime_pipe_name(&request.session_id);
         let identity = request.identity.unwrap_or_else(|| self.identity.clone());
         let dbgeng_dirs = prepare_dbgeng_dirs_for_worker_identity(&identity, &request.dbgeng_dirs)?;
         let dbgeng_dir_count = dbgeng_dirs.len();
@@ -1032,13 +1029,8 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
         ));
         let commands = WorkerTcpListener::bind()?;
         let control = WorkerTcpListener::bind()?;
-        let mut bootstrap = serde_json::to_vec(&WorkerTcpBootstrap {
-            version: dbgatlas_worker_protocol::WORKER_PROTOCOL_VERSION,
-            commands: commands.endpoint(),
-            control: control.endpoint(),
-        })?;
-        bootstrap.push(b'\n');
-        let lifetime_pipe = WorkerPipeServer::create(&lifetime_pipe_name)?;
+        let lifetime = WorkerTcpListener::bind()?;
+        let ports = [commands.port()?, control.port()?, lifetime.port()?];
         let worker_exe = self
             .worker_exe
             .clone()
@@ -1057,7 +1049,7 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
             })?;
         let mut child = spawn_worker_process(
             &worker_exe,
-            &lifetime_pipe_name,
+            ports,
             request.session_id.id.as_str(),
             &identity,
             &dbgeng_dirs,
@@ -1075,11 +1067,11 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
         let snapshot = Arc::new(Mutex::new(None));
         let channels = (|| -> Result<_, ServiceError> {
             let deadline = Instant::now() + Duration::from_millis(request.startup_timeout_ms);
-            let mut lifetime = lifetime_pipe.connect(request.startup_timeout_ms)?;
-            lifetime.verify_peer_pid(child.pid(), false)?;
-            lifetime.write_all(&bootstrap)?;
-            let commands = commands.accept(deadline)?;
-            let control = control.accept(deadline)?;
+            let pid = child.pid();
+            let commands = commands.accept(pid, deadline)?;
+            let control = control.accept(pid, deadline)?;
+            let lifetime = lifetime.accept(pid, deadline)?;
+            lifetime.set_write_timeout(Some(WORKER_HEARTBEAT_INTERVAL))?;
             let connection = WorkerConnection::start(commands, snapshot.clone())?;
             Ok((connection, control, lifetime))
         })();
@@ -1122,7 +1114,6 @@ impl WorkerSupervisor for ProcessWorkerSupervisor {
         ));
         Ok(WorkerHandle {
             worker_id,
-            pipe_name: lifetime_pipe_name,
             session_id: request.session_id,
             identity,
         })

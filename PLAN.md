@@ -124,7 +124,7 @@ M3 安装态遗留的用户 Dump 打开延迟已于 2026-11-23 修复。相同 D
 
 ### 迭代 6：远端后端
 
-- 本机阶段已将控制服务与专用 worker 的命令/事件和中断/取消迁移到独立的 loopback TCP 连接，复用现有 Session、Execution 和 worker 消息语义。本机存活管道用于启动握手与进程监管。已完成 Windows 安装态 Dump、存活目标、输出、独立控制及 ETW/TTD 冒烟。见[工作进程模型](docs/worker-model.md)和[本机 TCP 验收](docs/iteration-6-local-validation.md)。
+- 本机阶段的命令/事件、中断/取消和存活监控分别使用独立的 loopback TCP 连接。连接双方核对对端进程，worker 校验协议版本，复用现有 Session、Execution 和 worker 消息语义。验收覆盖 Windows 安装态 Dump、存活目标、输出、独立控制及 ETW/TTD。见[工作进程模型](docs/worker-model.md)和[本机 TCP 验收](docs/iteration-6-local-validation.md)。
 - 复用执行契约，增加远端后端接入；明确连接身份、认证、传输、进程所有权及连接生命周期，不直接放宽现有 MCP listener 的 loopback 限制。
 - 区分控制端与后端节点路径，支持输出文件取回。断线后核对原操作，避免重复执行有副作用的命令；无法确定时如实返回未知。
 - 验收：使用同一组原生命令分别完成本机与远端调试；模拟中途断线，重连后能确认状态、找回输出或明确报告缺口。VM 启停和快照管理不在本轮范围。

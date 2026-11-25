@@ -188,7 +188,7 @@ flowchart LR
 
 - 内部协议建议 v7 → v8，保留本机协议边界。增加明确的 accepted/started/completed 消息与带序号的 session event；结果和事件分别标记，不能让旧客户端将事件误解为响应。
 - 现有业务管道改为单 writer、单 reader 的全双工消息通道：writer 只在写帧时短暂占锁，reader 长驻按 request_id/execution_id 分发。普通请求仍由会话准入限制为一个。
-- 增加独立 control pipe 用于 interrupt/cancel/关闭协调，保持现有 lifetime pipe/watchdog 职责不变。控制通道不发送大输出，也不能排在普通输出写入之后。
+- 独立控制通道用于 interrupt/cancel，关闭由所有者线程协调。输出背压不能阻塞控制通道。存活监控与连接布局见[工作进程模型](worker-model.md)。
 - 控制请求含会话、执行代次和关联 execution_id；每次投递核对绑定，旧请求返回 stale。kill 继续由 supervisor 核对进程实例，不依赖卡死引擎响应。
 - 服务端执行协调器持有接受、派发、完成与 finalization，不再把工作寿命绑定 handler 栈。接收事件更新 summary 并通知等待者；不为每个轮询请求再启动一个执行线程。
 - 输出传输用有界元数据/范围通知，原始大文本保存在文件；状态与控制消息不被大量输出饿死。记录任何不可恢复缺口，并限制线程、内存队列和并发观察者数量。

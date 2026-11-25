@@ -512,7 +512,6 @@ impl WorkerSupervisor for RecordingIdentitySupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id,
-            pipe_name: "test-pipe".to_string(),
             identity: request
                 .identity
                 .unwrap_or(WorkerIdentity::CurrentUserDevMode),
@@ -595,7 +594,6 @@ impl WorkerSupervisor for AccessDeniedThenActiveSupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id,
-            pipe_name: "test-pipe".to_string(),
             identity,
         })
     }
@@ -675,7 +673,6 @@ impl WorkerSupervisor for FailingStartSupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id,
-            pipe_name: "test-pipe".to_string(),
             identity: WorkerIdentity::CurrentUserDevMode,
         })
     }
@@ -718,7 +715,6 @@ impl WorkerSupervisor for FailingEvalSupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id,
-            pipe_name: "test-pipe".to_string(),
             identity: WorkerIdentity::CurrentUserDevMode,
         })
     }
@@ -761,7 +757,6 @@ impl WorkerSupervisor for ArtifactThenTransportFailureSupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id,
-            pipe_name: "test-pipe".to_string(),
             identity: WorkerIdentity::CurrentUserDevMode,
         })
     }
@@ -917,7 +912,6 @@ fn test_worker_handle(session_id: SessionRef) -> WorkerHandle {
     WorkerHandle {
         worker_id: Id::new(format!("test-worker-{}", session_id.id.as_str())).unwrap(),
         session_id,
-        pipe_name: "test-pipe".to_string(),
         identity: WorkerIdentity::CurrentUserDevMode,
     }
 }
@@ -978,7 +972,6 @@ impl WorkerSupervisor for InstrumentedWorkerSupervisor {
         Ok(WorkerHandle {
             worker_id: Id::new(format!("test-worker-{}", request.session_id.id.as_str())).unwrap(),
             session_id: request.session_id.clone(),
-            pipe_name: format!(r"\\.\pipe\test-{}", request.session_id.id.as_str()),
             identity: WorkerIdentity::CurrentUserDevMode,
         })
     }

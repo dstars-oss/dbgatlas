@@ -6,8 +6,7 @@ use dbgatlas_model::{
     DEFAULT_INLINE_RESULT_BYTE_LIMIT, OperationRef, ResultPreview, SessionRef, Timestamp,
 };
 use dbgatlas_runtime::RuntimeConfig;
-use dbgatlas_service::pipe_io::PipeStream;
-use dbgatlas_service::worker_tcp::{WorkerTcpBootstrap, read_jsonl_line};
+use dbgatlas_service::worker_tcp::{WORKER_HEARTBEAT, connect_worker_channel, read_jsonl_line};
 use dbgatlas_worker_protocol::{
     WorkerArtifactRole, WorkerArtifactWrite, WorkerEnvelope, WorkerRequest, WorkerResponse,
     decode_jsonl, encode_jsonl,
@@ -41,15 +40,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let args = WorkerArgs::parse()?;
-    let mut lifetime_pipe = open_pipe(&args.lifetime_pipe)?;
-    lifetime_pipe.verify_peer_pid(args.service_pid, true)?;
-    let bootstrap: WorkerTcpBootstrap = serde_json::from_str(&read_lifetime_line_with_timeout(
-        &mut lifetime_pipe,
-        LIFETIME_WATCHDOG_TIMEOUT,
-    )?)?;
-    let (commands, control) = bootstrap.connect(Instant::now() + LIFETIME_WATCHDOG_TIMEOUT)?;
+    let [commands_port, control_port, lifetime_port] = args.worker_ports;
+    let deadline = Instant::now() + LIFETIME_WATCHDOG_TIMEOUT;
+    let commands = connect_worker_channel(commands_port, args.service_pid, deadline)?;
+    let control = connect_worker_channel(control_port, args.service_pid, deadline)?;
+    let lifetime = connect_worker_channel(lifetime_port, args.service_pid, deadline)?;
+    lifetime.set_read_timeout(Some(LIFETIME_WATCHDOG_TIMEOUT))?;
     let ownership_file = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let _watchdog = start_lifetime_watchdog(lifetime_pipe, ownership_file.clone());
+    let _watchdog = start_lifetime_watchdog(lifetime, ownership_file.clone());
     let mut state = WorkerState::new(args.session_id.clone(), args.dbgeng_dirs.clone());
     state.ownership_file = ownership_file;
     interaction::run(args, state, commands, control)
@@ -57,7 +55,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Debug)]
 struct WorkerArgs {
-    lifetime_pipe: String,
+    worker_ports: [u16; 3],
     service_pid: u32,
     session_id: String,
     dbgeng_dirs: Vec<PathBuf>,
@@ -73,13 +71,26 @@ impl WorkerArgs {
         I: IntoIterator<Item = String>,
     {
         let mut args = args.into_iter();
-        let mut lifetime_pipe = None;
+        let mut worker_ports = None;
         let mut service_pid = None;
         let mut session_id = None;
         let mut dbgeng_dirs = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--lifetime-pipe" => lifetime_pipe = args.next(),
+                "--worker-ports" => {
+                    let ports = args.next().ok_or("missing --worker-ports value")?;
+                    let parsed = ports
+                        .split(',')
+                        .map(str::parse::<std::num::NonZeroU16>)
+                        .map(|port| port.map(std::num::NonZeroU16::get))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| "invalid --worker-ports")?;
+                    worker_ports = Some(
+                        parsed
+                            .try_into()
+                            .map_err(|_| "expected three --worker-ports")?,
+                    );
+                }
                 "--service-pid" => {
                     service_pid = Some(
                         args.next()
@@ -100,7 +111,7 @@ impl WorkerArgs {
             }
         }
         Ok(Self {
-            lifetime_pipe: lifetime_pipe.ok_or_else(|| "missing --lifetime-pipe".to_string())?,
+            worker_ports: worker_ports.ok_or("missing --worker-ports")?,
             service_pid: service_pid
                 .filter(|pid| *pid > 0)
                 .ok_or("missing or zero --service-pid")?,
@@ -111,96 +122,22 @@ impl WorkerArgs {
 }
 
 fn start_lifetime_watchdog(
-    mut lifetime_pipe: PipeStream,
+    mut stream: TcpStream,
     ownership_file: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        loop {
-            match read_lifetime_line_with_timeout(&mut lifetime_pipe, LIFETIME_WATCHDOG_TIMEOUT) {
-                Ok(line) if line.trim_end() == "tick" => {}
-                Ok(_) => {}
-                Err(_) => {
-                    if let Ok(path) = ownership_file.lock() {
-                        if let Some(path) = path.as_ref() {
-                            let _ = dbgatlas_service::process_identity::cleanup(path);
-                            if let Some(directory) = path.parent() {
-                                let _ = dbgatlas_service::recover_recording_resources(directory);
-                            }
-                        }
-                    }
-                    std::process::exit(0);
+        let mut heartbeat = [0];
+        while stream.read_exact(&mut heartbeat).is_ok() && heartbeat[0] == WORKER_HEARTBEAT {}
+        if let Ok(path) = ownership_file.lock() {
+            if let Some(path) = path.as_ref() {
+                let _ = dbgatlas_service::process_identity::cleanup(path);
+                if let Some(directory) = path.parent() {
+                    let _ = dbgatlas_service::recover_recording_resources(directory);
                 }
             }
         }
+        std::process::exit(0);
     })
-}
-
-#[cfg(windows)]
-fn read_lifetime_line_with_timeout(
-    reader: &mut PipeStream,
-    timeout: Duration,
-) -> Result<String, std::io::Error> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-
-    let started = Instant::now();
-    let mut bytes = Vec::new();
-    loop {
-        let mut available = 0;
-        let ok = unsafe {
-            PeekNamedPipe(
-                reader.as_raw_handle() as _,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if available == 0 {
-            if started.elapsed() >= timeout {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out waiting for lifetime heartbeat",
-                ));
-            }
-            thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        let mut byte = [0u8; 1];
-        let read = reader.read(&mut byte)?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "lifetime pipe closed",
-            ));
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            return String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
-        }
-        if bytes.len() > 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "lifetime heartbeat line is too large",
-            ));
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn read_lifetime_line_with_timeout(
-    _reader: &mut PipeStream,
-    _timeout: Duration,
-) -> Result<String, std::io::Error> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "worker lifetime pipes require Windows",
-    ))
 }
 
 struct WorkerState {
@@ -752,39 +689,6 @@ fn append_event(path: &Path, event: &serde_json::Value) -> Result<(), std::io::E
     file.write_all(b"\n")
 }
 
-#[cfg(windows)]
-fn open_pipe(pipe_name: &str) -> Result<PipeStream, std::io::Error> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
-    let mut last_error = None;
-    for _ in 0..50 {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(pipe_name)
-        {
-            Ok(file) => return Ok(PipeStream::from_file(file)),
-            Err(error) => {
-                last_error = Some(error);
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out opening pipe")
-    }))
-}
-
-#[cfg(not(windows))]
-fn open_pipe(_pipe_name: &str) -> Result<PipeStream, std::io::Error> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "named pipe worker transport is only supported on Windows",
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,35 +712,5 @@ mod tests {
             }
             other => panic!("expected failed response, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn worker_args_require_lifetime_pipe() {
-        let error = WorkerArgs::parse_from(vec![
-            "--service-pid".to_string(),
-            "123".to_string(),
-            "--session-id".to_string(),
-            "session-001".to_string(),
-        ])
-        .unwrap_err();
-
-        assert!(error.contains("missing --lifetime-pipe"));
-    }
-
-    #[test]
-    fn worker_args_accept_lifetime_pipe() {
-        let args = WorkerArgs::parse_from(vec![
-            "--service-pid".to_string(),
-            "123".to_string(),
-            "--lifetime-pipe".to_string(),
-            r"\\.\pipe\dbgatlas-life-test".to_string(),
-            "--session-id".to_string(),
-            "session-001".to_string(),
-        ])
-        .unwrap();
-
-        assert_eq!(args.service_pid, 123);
-        assert_eq!(args.lifetime_pipe, r"\\.\pipe\dbgatlas-life-test");
-        assert_eq!(args.session_id, "session-001");
     }
 }

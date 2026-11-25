@@ -13,7 +13,7 @@ Current implementation includes:
 - A read-only management UI at **http://localhost:7332/**, on a separate loopback listener. Select a registered project to browse sessions, filter operations and inspect file outputs. See [management UI](docs/management-ui.md) for configuration and MVP limits.
 - A `0.4.0` service API with one method registry driving JSON-RPC dispatch and MCP tool schemas.
 - A Rust workspace split into `model`, `workspace`, `adapter`, `core`, `cli`, and a minimal `dbgeng` native wrapper.
-- Session/Execution API with terminal summaries, immutable execution context and transactional SQLite history. Dedicated workers for DbgEng, ETW and TTD recording use v9 JSONL over loopback TCP for commands, events and independent control. A Windows lifetime pipe handles startup and process monitoring.
+- Session/Execution API with terminal summaries, immutable execution context and transactional SQLite history. Dedicated workers for DbgEng, ETW and TTD recording use separate loopback TCP connections for v9 JSONL commands and events, independent control, and process monitoring.
 - Independent `session.interrupt` and cooperative command cancellation, with epoch validation, native events and raw output spooling. Action waits default to 1000 ms (maximum 30000); expiry does not cancel or kill. Explicit legacy debug `timeout_ms` is rejected with migration guidance to `wait_ms`.
 - Runtime configuration types in `dbgatlas-runtime`, kept separate from workspace manifests.
 - A visible analysis workspace layout with `artifacts/`, `analysis/`, and optional `inputs/`.

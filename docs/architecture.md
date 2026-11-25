@@ -67,7 +67,7 @@ Artifact 是 Session/Execution 引用的材料：工具产物记录 producer_ses
 | `dbgatlas-model` | 公共 Session、OperationDetails、环境/进程身份与状态 | 与本机运行对象分开 |
 | `dbgatlas-debug` | 目标、会话、命令及 manager 类型 | 引入环境/后端关联和生命周期边界，避免公共模型绑定本机 worker |
 | `dbgatlas-core` / `dbgatlas-adapter` | 通用短调用与产物登记 | 不是现有所有调试调用的必经路径；同步 invoke 不等于完整后端协议 |
-| `dbgatlas-worker-protocol` | DbgEng/ETW/TTD 专用 worker 的 v9 JSONL 消息 | 本机命令、事件和独立控制走 loopback TCP；执行侧路径由所在环境解释，远端连接与产物传输独立设计 |
+| `dbgatlas-worker-protocol` | DbgEng/ETW/TTD 专用 worker 的 v9 JSONL 消息 | 本机命令和事件、独立控制、存活监控分别走 loopback TCP；执行侧路径由所在环境解释，远端连接与产物传输独立设计 |
 | `dbgatlas-runtime` | 工具发现、安装和本机身份策略 | 将执行侧配置归属到对应环境，不在控制层解释远端安装路径 |
 | `dbgatlas-workspace` | 工作区、操作与产物记录 | 保留当前落盘路径，逐步接收与执行位置解耦的输出关联 |
 | native adapter / safe wrapper | DbgEng、ETW 本地能力 | 留在执行侧，FFI 不成为跨机器协议 |

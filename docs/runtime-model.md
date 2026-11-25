@@ -7,7 +7,7 @@ DbgAtlas 区分 analysis workspace 和 runtime install/config。workspace 保存
 - 环境是执行/目标定位上下文，本机提供默认环境；不等同于虚拟化管理，也不要求每个环境都安装 DbgAtlas 服务。
 - 后端环境解析其工具、PID、工作目录和本地文件，控制端保存关联与逻辑输出引用。远端环境的路径不能通过控制端 PathBuf 直接验证或打开。
 - 后端进程所在环境与目标环境可以不同，例如本机调试器连接远程内核；本机/远端连接不决定目标语义。
-- 本机 LocalSystem、active interactive user、SCM、named pipe 和安装 runtime 路径属于 Windows 执行实现，不作为所有平台的环境协议。
+- 本机 LocalSystem、active interactive user、SCM 和安装 runtime 路径属于 Windows 执行实现，不作为所有平台的环境协议。
 - 迭代 2 建立归属和接口边界，迭代 6 才实现远端连接/部署；不提前新增远端地址、凭据或 VM 快照配置。
 
 ## 当前本机实现
