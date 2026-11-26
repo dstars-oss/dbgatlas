@@ -66,4 +66,6 @@ CPU sampling 和 TTD 的并发额度由控制服务统一管理，不能因多�
 
 目标运行时所有者持续 WaitForEvent(INFINITE)。关闭用 EXIT 唤醒；E_PENDING 后不查询线程/栈帧，也不将引擎 BREAK 当成目标停止，随后 detach。异步输出写 session-output.log，缓存事件有界并记录 gap，事件与 HRESULT 分别留在 engine-events.jsonl / engine-results.jsonl；3C 的 execution.read / session.read 已提供有界公共游标读取。
 
-客户端 `wait_ms` 到期后可继续查询原执行。执行结果无法核实的失联场景记为 `unknown`。迭代 6 后续实现远端节点接入和结果核对，范围见 [迭代计划](../PLAN.md)。
+客户端 `wait_ms` 到期后可继续查询原执行。执行结果无法核实的失联场景记为 `unknown`。Windows Node 使用 `ProcessWorkerSupervisor` 拉起每个 Dump 会话独占的 `dbgatlas-worker.exe`。节点与该子进程仍通过本机 worker 协议通信。控制端与节点通过已配对的 TLS 连接交换打开、诊断和关闭请求。回执包含会话 ID 和执行 ID，节点保留回执直至控制端将其原子写入工作区并登记到中心库。结果输出有独立的字节长度和 SHA-256。
+
+正常关闭会话由节点回收 worker。节点进程或控制服务更换实例后，旧会话保留历史和进程归属，重新调试需要新建会话。节点连续失去控制服务 180 秒或凭据被拒绝时清理持有的 worker。控制端对逾期未投递的操作报告失败，已投递但结果无法核对的操作报告 `unknown`。

@@ -300,6 +300,7 @@ pub enum ServiceError {
 #[derive(Clone)]
 pub struct ServiceHost {
     history: HistoryStore,
+    node_gateway: Arc<node_gateway::Gateway>,
     management_bind: Option<SocketAddr>,
     service_instance: String,
     state: Arc<Mutex<ServiceState>>,
@@ -322,11 +323,15 @@ pub struct ServiceCapabilities {
 mod host_debug;
 mod host_recording;
 use host_recording::RemoteRecording;
+mod dump_exchange;
+mod dump_receipt;
+mod dump_session;
 mod execution;
 mod host_service;
 mod host_worker_ops;
 mod management;
 mod mcp_protocol;
+mod node_gateway;
 mod output_read;
 mod recording_executor;
 mod session_model;

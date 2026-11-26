@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>远端环境 · DbgAtlas</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/nodes.js" defer></script>
+  </head>
+  <body>
+    <aside class="rail">
+      <a class="brand" href="/">DbgAtlas</a
+      ><a class="node-nav" href="/">调试记录</a>
+      <div class="nav-active">远端环境</div>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <h1>远端环境</h1>
+          <p>为 Windows 主机创建安装包，查看注册和心跳状态。</p>
+        </div>
+      </header>
+      <section class="node-panel">
+        <h2>接入 Windows 主机</h2>
+        <form id="join">
+          <label for="bind">远端可达的本机 IP 和端口</label>
+          <div class="project-row">
+            <input
+              id="bind"
+              required
+              placeholder="例如 192.168.1.10:7333"
+              autocomplete="off"
+            /><button>生成安装包</button>
+          </div>
+        </form>
+        <p id="listener" role="status"></p>
+        <button type="button" class="secondary" id="disable" hidden>
+          停止接入监听
+        </button>
+        <div id="package" hidden>
+          <p><a id="download">在本机下载安装包</a></p>
+          <label for="remote">远端下载链接 · 15 分钟内可用，注册后失效</label
+          ><input id="remote" readonly />
+          <p>
+            在远端核对 HTTPS 证书 SHA-256
+            指纹，或从本机下载后传送。解压后以管理员身份运行 Install.cmd。
+          </p>
+          <code id="fingerprint"></code>
+        </div>
+      </section>
+      <div id="error" class="notice error" role="alert" hidden></div>
+      <section class="node-panel">
+        <h2>已注册环境</h2>
+        <div id="nodes"></div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -36,6 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Deploy or remove an outbound Windows environment client.
+    #[cfg(windows)]
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -71,6 +77,16 @@ enum Commands {
 }
 
 mod execution_cli;
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum NodeCommand {
+    Install,
+    Uninstall,
+    /// Send an authenticated heartbeat using the installed node configuration.
+    Check,
+    #[command(hide = true)]
+    Service,
+}
 use execution_cli::{ExecutionCommand, SessionCommand};
 
 #[derive(Subcommand)]
@@ -389,6 +405,26 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(windows)]
+        Commands::Node { command } => {
+            use dbgatlas_service::node_client;
+            match command {
+                NodeCommand::Check => {
+                    node_client::check()?;
+                    println!("Node heartbeat accepted.");
+                }
+                NodeCommand::Install => {
+                    node_client::install()?;
+                    println!("DbgAtlasNode installed and started.");
+                }
+                NodeCommand::Uninstall => {
+                    node_client::uninstall()?;
+                    println!("DbgAtlasNode uninstalled.");
+                }
+                NodeCommand::Service => node_client::dispatch()?,
+            }
+            Ok(())
+        }
         Commands::Session { command } => execution_cli::run(command.request()?, cli.json),
         Commands::Execution { command } => execution_cli::run(command.request()?, cli.json),
         Commands::Workspace { command } => run_workspace(command, cli.json),

@@ -8,6 +8,36 @@
   --line: #e2e9ec;
   --accent: #087f79;
 }
+.node-nav {
+  display: block;
+  padding: 12px 16px;
+  color: inherit;
+}
+.node-panel {
+  margin: 18px 0;
+  padding: 24px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.node-panel input {
+  width: 100%;
+}
+.node-panel code {
+  overflow-wrap: anywhere;
+}
+.node-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.node-entry small {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
 * {
   box-sizing: border-box;
 }

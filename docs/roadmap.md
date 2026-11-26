@@ -45,6 +45,8 @@ Management and `history.query` discover workspaces from the service catalog. His
 
 ## Validation evidence
 
+Windows nodes enroll through a single-use installation package issued by the local management page. The installed Windows service connects outbound over TLS. The controller persists registered environments in SQLite and exposes heartbeat status through `environment.list`. Nodes advertising `dump.diagnostics.v1` run a dedicated local worker per provisioned Windows minidump. The controller accepts the same session, execution and output APIs, archives acknowledged receipts and retrieves diagnostic output after reconnection. Remote live attach, launch, unrestricted native commands, ETW and TTD remain outside this implemented capability. See [node enrollment validation](iteration-6-node-validation.md).
+
 - [Iteration 1 validation](iteration-1-validation.md): local release/install and representative debug/ETW smoke results, with explicit untested paths.
 - [HTTP authentication removal](http-auth-removal-validation.md): local entry-point and installed-service checks.
 

@@ -28,6 +28,23 @@ management_enabled = true
 
 ## 页面流程
 
+### Windows 远端环境
+
+1. 打开本机管理页的 **远端环境**（`/nodes`），填写远端可达的本机 IP 和端口，例如 `192.168.1.10:7333`。首次生成安装包会启用该地址的 TLS 监听。网络和主机防火墙需允许节点到此地址的 TCP 连接。
+2. 页面可直接下载 ZIP，也可将限时 HTTPS 下载链接交给远端操作员。使用远端链接时，通过可信渠道核对页面给出的证书 SHA-256 指纹。链接及包内邀请在 15 分钟内有效，首次注册成功、停止监听或控制服务重启后失效。每台新主机单独生成一份。
+3. 在远端解压后以管理员身份运行 `Install.cmd`。Windows 服务 `DbgAtlasNode` 位于 `%ProgramFiles%\DbgAtlasNode`，开机自动启动，以 `LocalService` 身份空闲时约每秒主动轮询一次，执行诊断期间由专用 worker 工作。首次注册后，服务端只保存节点长期凭据的摘要。TLS 私钥在 Windows 使用控制服务账户的 DPAPI 保护。
+4. 页面与 MCP `environment.list` 显示环境 ID、主机名、来源 IP、版本、最后心跳时间及在线状态。当前监听实例在最近 30 秒内收到有效心跳才显示在线。故障排查可在远端提升权限执行 `dbgatlas.exe node check`，直接检查安装态凭据及 TLS 连通性。
+5. **停止接入监听**会保留已注册环境，再次启用原地址可恢复心跳。**撤销注册**会作废该节点凭据。卸载时从解压目录以管理员身份运行 `Uninstall.cmd`；需要重新注册时使用新安装包。管理页列出节点当前上报的能力。支持 `dump.diagnostics.v1` 的节点可以按下述流程使用。
+
+### 在已注册节点上诊断 Dump
+
+1. 在节点上把 Windows minidump 放进 `%ProgramFiles%\DbgAtlasNode\inputs`。文件名使用英文字母、数字、空格、点、下划线或连字符，扩展名为 `.dmp`。节点使用本机可用的 DbgEng 运行时。操作员也可以在安装目录的 `dbgeng` 子目录配置 x64 调试运行时。
+2. 在控制端项目目录运行 `dbgatlas session open --project-root . --environment-id <节点环境ID> --file crash.dmp`。MCP 的 `session.open` 接受同一个 `environment_id`。项目和输出保存在控制端，文件名在节点上解析。未选环境时默认使用本机。
+3. 用返回的会话 ID 执行 `dbgatlas session exec <会话ID> "r rip"`。本轮支持 `r`（寄存器）、`r rip`（x64 指令指针）、`k`（栈）、`lm`（模块）和 `~`（线程）。等待到期后用原执行 ID 调用 `execution.get` 和 `execution.read`。每次诊断最多回传 256 KiB UTF-8 输出，超过限制时返回输出缺口。
+4. 调用 `session.close` 释放节点 worker。已确认的诊断输出可按原执行 ID 分页读取。空的 inputs 目录会随卸载移除，操作员放入的 Dump 会保留。
+
+### 工作区与调试记录
+
 1. 从已登记项目下拉框选择项目，或输入标准项目根目录。页面默认打开最近活动项目，并支持通过 URL 直接定位。
 2. 按会话、状态、命令、ID、摘要或创建时间范围筛选，默认每页 40 条。时间采用本地输入，查询使用毫秒时间戳和左闭右开区间。
 3. 打开操作详情，查看输入、上下文和执行历史。选择产物可查看生产者和引用会话。文本输出按最多 64 KiB 分段读取。

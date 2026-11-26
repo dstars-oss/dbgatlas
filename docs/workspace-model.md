@@ -4,7 +4,7 @@ DbgAtlas 将调试历史集中保存在服务数据库，将产物与分析笔�
 
 ## 中心库与项目文件
 
-安装服务管理 `%ProgramData%\DbgAtlas\data\history.sqlite3`。开发服务默认使用用户数据目录下的 `DbgAtlas/data/history.sqlite3`，可用 `DBGATLAS_HISTORY_DB` 指定独立数据库。并行运行的开发或测试服务应各自指定数据库。SQLite 保存五类记录，完整命令文本输出、引擎事件流、Dump、ETL 和 TTD 继续存放在所属项目。备份需要同时保留中心库和项目文件。
+安装服务管理 `%ProgramData%\DbgAtlas\data\history.sqlite3`。开发服务默认使用用户数据目录下的 `DbgAtlas/data/history.sqlite3`，可用 `DBGATLAS_HISTORY_DB` 指定独立数据库。并行运行的开发或测试服务应各自指定数据库。SQLite 保存工作区历史与服务登记的远端环境，完整命令文本输出、引擎事件流、Dump、ETL 和 TTD 继续存放在所属项目。备份需要同时保留中心库和项目文件。
 
 | 表 | 内容 |
 | --- | --- |
@@ -13,6 +13,7 @@ DbgAtlas 将调试历史集中保存在服务数据库，将产物与分析笔�
 | `executions` | 已受理的动作、不可变输入和上下文、最新状态、输出引用、归档错误和该步骤的命令审计。 |
 | `artifacts` | 文件 ID、类型、相对位置、已知生产会话和生产执行。后续回放的输入引用保存在使用方会话。 |
 | `history_entries` | 按序保存执行更新、会话状态变化和观察到的关键事件。更新执行摘要和追加历史共用事务。 |
+| `remote_environments` | 服务级环境 ID、节点凭据的 SHA-256 摘要、主机名、版本、最近的来源 IP 和心跳时间。实时在线状态由当前接入监听实例观察。 |
 
 首次调试会在 `<project_root>/dbgatlas` 注册格式 2 的工作区，创建的 manifest 与数据库使用同一 UUID。v1.0 前按当前格式验收，旧工作区保留原件并提示使用新目录。项目目录离线后，服务仍可从中心库查询操作、历史和来源。读取正文时核对 manifest 身份、登记路径和文件边界。关闭活动会话并移动目录后，执行 `dbgatlas workspace relink <新工作区路径>` 核对 UUID 并更新登记路径。
 
@@ -152,4 +153,4 @@ recording workflow 返回同一类引用字段，并增加 `recording_id`。报�
 
 服务在派发操作前登记输入和执行上下文，后续更新保留同一执行 ID、原始输入和按序历史。归档失败单独记录在 `output_error` 中。重启后的现场控制需要新会话。打开历史记录、分页读取输出和查看来源均通过中心库及登记的文件引用完成。
 
-项目中的 `owned-processes.json`、`owned-helper-*.json`、`recovery.json` 及未确认 launch 标记为执行侧清理证据。高频调试事件及原始输出保留在会话目录。M1 的 JSONL 验证范围见[历史验收](management-mvp-validation.md)，中心库与故障验收见 [M2](management-m2-validation.md) 和 [M3](management-m3-validation.md)。
+项目中的 `owned-processes.json`、`owned-helper-*.json`、`recovery.json` 及未确认 launch 标记为执行侧清理证据。高频调试事件及原始输出保留在会话目录。远端 Dump 回执写入 `artifacts/sessions/<session-id>/node-receipts/<execution-id>.json`，并按 `node.dump_receipt` 在中心库登记摘要、会话和执行 ID。控制服务重启后，`execution.get` 和 `execution.read` 可凭执行 ID 查回已确认的诊断结果。M1 的 JSONL 验证范围见[历史验收](management-mvp-validation.md)，中心库与故障验收见 [M2](management-m2-validation.md) 和 [M3](management-m3-validation.md)。

@@ -33,7 +33,7 @@ flowchart TB
 
 控制端位置、后端进程所在环境、目标所在环境分别表达。本机是默认执行环境，不是所有路径和 PID 的全局解释空间。
 
-- 远端后端：控制端连接另一环境中的调试器进程。
+- 远端后端：Windows 节点安装客户端后主动连接控制服务。客户端部署、环境注册与心跳走独立 TLS 监听。已接入的 Windows Dump 诊断由节点使用同一套进程监管器启动会话专用 worker。控制服务保存 `control_environment` 和 `backend_environment`，目标文件名、worker PID 和进程创建时间归属后端环境。节点按会话和执行 ID 交付诊断结果。[已验收的 Dump 会话架构图](node-dump-architecture.drawio)
 - 原生远程目标：调试器通过其原生调试协议连接另一个环境中的目标。
 - 两者可组合；离线 Dump/回放在后端环境中打开，产生记录的原环境只作为来源信息保存。
 
@@ -82,6 +82,6 @@ CLI、MCP 和管理页面必须复用平台业务实现。这里的控制层是�
 4. 迭代 6 实现远端连接、身份与结果核对；环境模型的存在不代表远端已可用。
 5. GDB、官方 DbgX MCP 等接入方案按实际能力验证选择，不强制所有后端使用 C++ DLL，不预先替换现有 DbgEng。
 
-当前 `/rpc` 和 `/mcp` 保持无认证的 loopback 服务，并校验浏览器 `Origin`。未来远端后端通道独立设计，不能直接放宽当前 listener 来代替。安装与验证命令见[安装配置](install-configuration.md)及根目录 AGENTS.md。
+当前 `/rpc` 和 `/mcp` 使用 loopback 并校验浏览器 `Origin`。Windows 节点使用管理员在本机选定的 IP 和端口接入。安装包固定服务端证书，节点注册后用独立凭据报告心跳。安装与验证命令见[安装配置](install-configuration.md)及根目录 AGENTS.md。
 
-管理页面通过独立 loopback listener 提供只读查询，默认 `127.0.0.1:7332`。页面从中心库列出项目、会话、执行和产物来源，通过登记的文件引用读取完整输出。范围见[管理页面说明](management-ui.md)。
+管理页面默认使用独立 loopback listener `127.0.0.1:7332`，提供调试历史查询和远端节点注册管理。范围见[管理页面说明](management-ui.md)。

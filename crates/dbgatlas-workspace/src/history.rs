@@ -77,6 +77,52 @@ fn record<T: DeserializeOwned>(
 }
 
 impl HistoryStore {
+    pub fn database_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn register_node(
+        &self,
+        id: &str,
+        key_hash: &str,
+        computer: &str,
+        version: &str,
+        peer: &str,
+        seen: i64,
+    ) -> Result<(), WorkspaceError> {
+        self.db(|db| {
+            db.execute("INSERT INTO remote_environments(id,key_hash,computer,version,peer,last_seen) VALUES(?1,?2,?3,?4,?5,?6)", params![id,key_hash,computer,version,peer,seen])?;
+            Ok(())
+        })
+    }
+
+    pub fn touch_node(
+        &self,
+        id: &str,
+        key_hash: &str,
+        computer: &str,
+        version: &str,
+        peer: &str,
+        seen: i64,
+    ) -> Result<bool, WorkspaceError> {
+        self.db(|db| Ok(db.execute("UPDATE remote_environments SET computer=?3,version=?4,peer=?5,last_seen=?6 WHERE id=?1 AND key_hash=?2", params![id,key_hash,computer,version,peer,seen])? == 1))
+    }
+
+    pub fn remote_environments(&self) -> Result<Vec<serde_json::Value>, WorkspaceError> {
+        self.db(|db| {
+            let mut stmt = db.prepare("SELECT id,computer,version,peer,last_seen FROM remote_environments ORDER BY computer,id")?;
+            let rows = stmt.query_map([], |r| Ok(serde_json::json!({
+                "environment_id": r.get::<_,String>(0)?, "computer":r.get::<_,String>(1)?,
+                "version":r.get::<_,String>(2)?, "peer":r.get::<_,String>(3)?, "last_seen_ms":r.get::<_,i64>(4)?
+            })))?;
+            Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        })
+    }
+
+    pub fn revoke_node(&self, id: &str) -> Result<bool, WorkspaceError> {
+        self.db(|db| Ok(db.execute("DELETE FROM remote_environments WHERE id=?1", [id])? == 1))
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -147,6 +193,12 @@ impl HistoryStore {
                 }
             }
             tx.execute_batch(include_str!("history_indexes.sql"))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS remote_environments (
+                id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, computer TEXT NOT NULL,
+                version TEXT NOT NULL, peer TEXT NOT NULL, last_seen INTEGER NOT NULL
+            )",
+            )?;
             tx.commit()?;
             *slot = Some(db);
         }
@@ -223,6 +275,15 @@ impl HistoryStore {
                 history: self.clone(),
             })
         })
+    }
+
+    /// Resolve a globally generated artifact ID without opening any unrelated project volume.
+    pub fn workspace_for_artifact(
+        &self,
+        id: &ArtifactRef,
+    ) -> Result<Option<Workspace>, WorkspaceError> {
+        let root=self.db(|db|Ok(db.query_row("SELECT w.root FROM artifacts a JOIN workspaces w ON w.id=a.workspace_id WHERE a.id=?1 AND w.ready=1",[id.id.as_str()],|row|row.get::<_,String>(0)).optional()?))?;
+        root.map(|r| self.lookup(r)).transpose()
     }
 
     pub fn workspaces(&self) -> Result<Vec<PathBuf>, WorkspaceError> {

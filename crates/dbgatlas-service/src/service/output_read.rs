@@ -72,6 +72,16 @@ impl ServiceHost {
                 .ok_or_else(|| ServiceError::Rpc("max_bytes must be from 4 through 65536".into()))?
                 as usize,
         };
+        if !session_stream {
+            let id: OperationRef = serde_json::from_value(params["execution_id"].clone())?;
+            if !self.lock_state()?.operations.contains_key(id.id.as_str()) {
+                return super::dump_receipt::Archived::find(&self.history, &id)?.read(
+                    &params,
+                    max_bytes,
+                    &self.executions.cursors.lock().unwrap(),
+                );
+            }
+        }
         let mut archived_lengths = std::collections::HashMap::new();
         let (resource, workspace, paths, artifacts, finished, mut gap) = if session_stream {
             let sid: SessionRef = serde_json::from_value(params["session_id"].clone())?;

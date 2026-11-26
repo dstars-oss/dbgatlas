@@ -23,9 +23,15 @@ impl InvalidId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Id(String);
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Id {
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidId> {
@@ -284,5 +290,16 @@ mod tests {
         assert_eq!(preview.value, "hello");
         assert!(!preview.truncated);
         assert_eq!(preview.full_byte_len, 5);
+    }
+}
+
+#[test]
+fn object_and_string_references_validate_ids_identically() {
+    for value in [
+        serde_json::json!("../invalid"),
+        serde_json::json!({"id":"../invalid"}),
+        serde_json::json!({"id":""}),
+    ] {
+        assert!(serde_json::from_value::<OperationRef>(value).is_err());
     }
 }

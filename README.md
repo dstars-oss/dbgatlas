@@ -10,7 +10,7 @@ This repository contains the tool implementation. Real investigation data belong
 
 Current implementation includes:
 
-- A read-only management UI at **http://localhost:7332/**, on a separate loopback listener. Select a registered project to browse sessions, filter operations and inspect file outputs. See [management UI](docs/management-ui.md) for configuration and MVP limits.
+- A local management UI at **http://localhost:7332/** for browsing debugging records. Its **远端环境** page generates Windows node installation packages and shows enrollment status and minidump diagnostic capability. Use `session open --environment-id <node-id> --file crash.dmp` for a dump provisioned in the node inputs directory. See [management UI](docs/management-ui.md) for deployment and configuration.
 - A `0.4.0` service API with one method registry driving JSON-RPC dispatch and MCP tool schemas.
 - A Rust workspace split into `model`, `workspace`, `adapter`, `core`, `cli`, and a minimal `dbgeng` native wrapper.
 - Session/Execution API with terminal summaries, immutable execution context and transactional SQLite history. Dedicated workers for DbgEng, ETW and TTD recording use separate loopback TCP connections for v9 JSONL commands and events, independent control, and process monitoring.

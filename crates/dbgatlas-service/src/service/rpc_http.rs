@@ -623,7 +623,9 @@ pub fn run_http_service_until(
         "http_service_start bind={}",
         sanitize_log_value(&config.bind.to_string())
     ));
+    host.node_gateway.restore(&host.history);
     while !shutdown.is_stopping() {
+        host.node_gateway.accept(&host.history, &shutdown);
         let mut accepted_any = false;
         for (listener, is_management) in std::iter::once((&listener, false))
             .chain(management.as_ref().map(|listener| (listener, true)))
@@ -656,7 +658,7 @@ pub fn run_http_service_until(
                 let response_result = if is_management {
                     management::handle_stream(&mut stream, &host)
                 } else {
-                    handle_http_stream(&mut stream, &host, Some(peer_addr))
+                    handle_http_stream(&mut stream, &host, Some(peer_addr)).map(String::into_bytes)
                 };
                 let (response, write_stage) = match response_result {
                     Ok(response) => (response, "write_response"),
@@ -664,7 +666,7 @@ pub fn run_http_service_until(
                         http_status_for(&error),
                         &JsonRpcResponse::error(None, rpc_error_for(error)),
                     ) {
-                        Ok(response) => (response, "write_error_response"),
+                        Ok(response) => (response.into_bytes(), "write_error_response"),
                         Err(error) => {
                             if let Err(write_error) = stream.write_all(error.to_string().as_bytes())
                             {
@@ -681,7 +683,7 @@ pub fn run_http_service_until(
                         }
                     },
                 };
-                if let Err(error) = stream.write_all(response.as_bytes()) {
+                if let Err(error) = stream.write_all(&response) {
                     append_http_diagnostic_log(
                         write_stage,
                         &DiagnosticContext {
@@ -843,7 +845,7 @@ pub(super) fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, S
 }
 
 pub(super) fn read_http_request_bounded(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     body_limit: usize,
 ) -> Result<HttpRequest, ServiceError> {
     let mut buffer = Vec::new();

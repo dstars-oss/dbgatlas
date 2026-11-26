@@ -69,7 +69,7 @@ pub(super) fn mcp_tool_descriptors() -> Vec<Value> {
 fn method_route(name: &str) -> MethodRoute {
     match name.split_once('.').map(|(prefix, _)| prefix) {
         Some("workspace") | Some("history") => MethodRoute::Workspace,
-        Some("service") => MethodRoute::Service,
+        Some("service") | Some("environment") => MethodRoute::Service,
         Some("session") => MethodRoute::Session,
         Some("debug") => MethodRoute::Debug,
         Some("recording") => MethodRoute::Recording,
@@ -83,6 +83,11 @@ fn method_route(name: &str) -> MethodRoute {
 
 fn registered_method_descriptors() -> Vec<Value> {
     let mut tools = vec![
+        mcp_tool(
+            "environment.list",
+            "List enrolled Windows nodes, their heartbeat status, and the node listener.",
+            json!({"type":"object","properties":{}}),
+        ),
         mcp_tool(
             "history.query",
             "Browse the central catalog: overview lists projects; workspace pages executions; history reads changes; provenance finds file producers and consumers; output reads registered files.",
@@ -418,7 +423,7 @@ fn execution_descriptors() -> Vec<Value> {
             "session.open",
             "Open a dbgeng session. The service owns opening after the wait budget expires; use the returned session/execution IDs to observe it. Do not automatically replay a launch after losing its response.",
             schema(
-                json!({"project_root":{"type":"string"},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
+                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"local, or an online environment with dump.diagnostics.v1; use a provisioned .dmp filename on that node"},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
                 json!(["project_root", "target"]),
             ),
         ),

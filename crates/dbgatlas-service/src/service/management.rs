@@ -1,9 +1,8 @@
-//! Read-only management surface. Records remain owned by Workspace; the browser
-//! never receives a generic RPC bridge or an arbitrary file-read endpoint.
+//! Local history queries and Windows node enrollment management.
 use super::*;
 use std::io::{Seek, SeekFrom};
 
-fn response(status: u16, content_type: &str, body: &str) -> String {
+fn response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         403 => "Forbidden",
@@ -14,7 +13,7 @@ fn response(status: u16, content_type: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )
+    ).into_bytes()
 }
 
 fn validate_browser(request: &rpc_http::HttpRequest, port: u16) -> bool {
@@ -46,7 +45,7 @@ fn validate_browser(request: &rpc_http::HttpRequest, port: u16) -> bool {
 pub(super) fn handle_stream(
     stream: &mut TcpStream,
     host: &ServiceHost,
-) -> Result<String, ServiceError> {
+) -> Result<Vec<u8>, ServiceError> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = rpc_http::read_http_request_bounded(stream, 16 * 1024)?;
@@ -58,7 +57,31 @@ pub(super) fn handle_stream(
         ));
     }
     if request.method == "GET" {
+        if request.path.starts_with("/node-package/") {
+            return match host.node_gateway.package(&request.path) {
+                Ok(bytes) => {
+                    let mut reply = Vec::with_capacity(bytes.len() + 300);
+                    node_gateway::write_package(&mut reply, &bytes)?;
+                    Ok(reply)
+                }
+                Err(_) => Ok(response(
+                    404,
+                    "text/plain",
+                    "Enrollment package unavailable",
+                )),
+            };
+        }
         return Ok(match request.path.split('?').next().unwrap_or("") {
+            "/nodes" => response(
+                200,
+                "text/html; charset=utf-8",
+                include_str!("management/nodes.html"),
+            ),
+            "/nodes.js" => response(
+                200,
+                "text/javascript; charset=utf-8",
+                include_str!("management/nodes.js"),
+            ),
             "/" => response(
                 200,
                 "text/html; charset=utf-8",
@@ -80,7 +103,7 @@ pub(super) fn handle_stream(
     if request.method != "POST" {
         return Ok(response(405, "text/plain", "Method not allowed"));
     }
-    if request.path != "/api/query" {
+    if !matches!(request.path.as_str(), "/api/query" | "/api/nodes") {
         return Ok(response(404, "text/plain", "Not found"));
     }
     if !request.headers.get("content-type").is_some_and(|v| {
@@ -98,7 +121,15 @@ pub(super) fn handle_stream(
     }
     let result = serde_json::from_slice::<Value>(&request.body)
         .map_err(ServiceError::from)
-        .and_then(|params| host.management_query(&params));
+        .and_then(|params| if request.path == "/api/nodes" {
+            match params["action"].as_str() {
+                Some("invite") => host.node_gateway.invite(&host.history, serde_json::from_value(params["bind"].clone())?),
+                Some("disable") => host.node_gateway.disable(&host.history),
+                Some("revoke") => Ok(json!({"revoked":host.node_gateway.revoke(&host.history,params["environment_id"].as_str().unwrap_or(""))?})),
+                Some("list") => host.node_gateway.status(&host.history),
+                _ => Err(ServiceError::Rpc("unknown node action".into())),
+            }
+        } else { host.management_query(&params) });
     Ok(match result {
         Ok(value) => response(
             200,

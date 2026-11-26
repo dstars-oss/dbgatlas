@@ -16,7 +16,25 @@ impl ServiceHost {
         capability: &str,
         input: Value,
     ) -> Result<(), ServiceError> {
-        let env = Environment::local(&self.service_instance);
+        let control = Environment::local(&self.service_instance);
+        let selected = input["environment_id"].as_str().unwrap_or("local");
+        let (env, context) = if selected == "local" {
+            (control.clone(), json!({}))
+        } else {
+            let instance = self
+                .node_gateway
+                .active_dump_node(selected)
+                .ok_or_else(|| ServiceError::Rpc("dump node unavailable".into()))?;
+            (
+                Environment {
+                    id: selected.into(),
+                    system_instance: None,
+                    os: Some("windows".into()),
+                    architecture: None,
+                },
+                json!({"node_instance":instance}),
+            )
+        };
         let target_kind = target
             .get("kind")
             .or_else(|| target.get("type"))
@@ -39,7 +57,8 @@ impl ServiceHost {
             kind,
             workspace: WorkspaceRef::new(workspace.root()),
             service_instance: self.service_instance.clone(),
-            control_environment: env.clone(),
+            control_environment: control,
+            backend_environment: env.clone(),
             lifecycle: SessionLifecycle::Opening,
             connection: ConnectionState::Unknown,
             worker: None,
@@ -69,7 +88,7 @@ impl ServiceHost {
                 source: "open_request".into(),
                 observed_at: now,
             },
-            context: json!({}),
+            context,
             capabilities: vec![],
             policy: ClosePolicy::default(),
             cleanup: CleanupResult::default(),
@@ -126,7 +145,11 @@ impl ServiceHost {
             session_id: Some(session_id.clone()),
             input: Some(input),
             execution_context: snapshot
-                .filter(|s| s.worker.is_some() && !capability.starts_with("debug."))
+                .filter(|s| {
+                    s.worker.is_some()
+                        && (s.backend_environment.id != "local"
+                            || !capability.starts_with("debug."))
+                })
                 .map(|s| ExecutionContext {
                     worker: s.worker,
                     target: s.target,
@@ -180,7 +203,7 @@ impl ServiceHost {
             .ok_or_else(|| ServiceError::SessionNotFound(session_id.to_string()))?;
         let binding = WorkerBinding {
             worker_id: worker.worker_id.clone(),
-            environment: session.control_environment.clone(),
+            environment: session.backend_environment.clone(),
             process: self.supervisor.process_instance(worker),
             backend: backend.into(),
             execution_identity: serde_json::to_value(&worker.identity)?
@@ -261,11 +284,11 @@ impl ServiceHost {
         }
         let mut process = self.supervisor.process_instance(worker);
         if let Some(process) = &mut process {
-            process.environment_id = session.control_environment.id.clone();
+            process.environment_id = session.backend_environment.id.clone();
         }
         session.worker = Some(WorkerBinding {
             worker_id: worker.worker_id.clone(),
-            environment: session.control_environment.clone(),
+            environment: session.backend_environment.clone(),
             process,
             backend: backend.into(),
             execution_identity: serde_json::to_value(&worker.identity)?
@@ -470,12 +493,35 @@ impl ServiceHost {
                 }
             }
         }
-        let state = self.lock_state()?;
+        let mut state = self.lock_state()?;
         let session = state
             .summaries
-            .get(params.session_id.id.as_str())
+            .get_mut(params.session_id.id.as_str())
             .ok_or_else(|| ServiceError::SessionNotFound(params.session_id.to_string()))?;
-        Ok(serde_json::to_value(session)?)
+        if session.backend_environment.id != "local"
+            && !session.lifecycle.is_terminal()
+            && self.dump_binding_retired(session)?
+        {
+            session.lifecycle = SessionLifecycle::Failed;
+            session.connection = ConnectionState::Disconnected;
+            session.error = Some("node instance ended; previous worker cleanup unconfirmed".into());
+            session.updated_at = Timestamp::now();
+            self.persist_session(session)?;
+        }
+        let mut value = serde_json::to_value(&*session)?;
+        if session.backend_environment.id != "local" && !session.lifecycle.is_terminal() {
+            let instance = self
+                .node_gateway
+                .active_dump_node(&session.backend_environment.id);
+            value["connection"] = json!(if instance.is_some()
+                && json!(instance) == session.context["node_instance"]
+            {
+                "connected"
+            } else {
+                "disconnected"
+            });
+        }
+        Ok(value)
     }
 }
 
@@ -484,7 +530,7 @@ fn apply_snapshot(session: &mut Session, mut snapshot: dbgatlas_worker_protocol:
         return;
     }
     if let Some(process) = &mut snapshot.target_process {
-        process.environment_id = session.control_environment.id.clone();
+        process.environment_id = session.backend_environment.id.clone();
         if session
             .target
             .process

@@ -33,6 +33,9 @@ pub(super) struct ReadOutput {
 #[derive(Args)]
 #[group(id = "open", multiple = true)]
 pub(super) struct Open {
+    /// Execution environment. Remote file targets use a filename in the node inputs directory.
+    #[arg(long, default_value = "local")]
+    environment_id: String,
     #[arg(long)]
     project_root: PathBuf,
     #[arg(long, group = "target")]
@@ -164,7 +167,7 @@ impl SessionCommand {
                     anyhow::bail!("arguments after -- require --launch");
                 }
                 let target = if let Some(file) = open.file {
-                    json!({"kind":"file","path":absolute_path(file)?})
+                    json!({"kind":"file","path":if open.environment_id=="local"{absolute_path(file)?}else{file}})
                 } else if let Some(reference) = open.artifact_ref {
                     json!({"kind":"file","artifact_ref":reference})
                 } else if let Some(pid) = open.attach {
@@ -175,7 +178,7 @@ impl SessionCommand {
                 (
                     open.endpoint,
                     "session.open",
-                    json!({"project_root":absolute_path(open.project_root)?,"backend":"dbgeng","target":target,"worker_identity":open.worker_identity,"startup_timeout_ms":open.startup_timeout_ms,"wait_ms":open.wait_ms}),
+                    json!({"project_root":absolute_path(open.project_root)?,"backend":"dbgeng","environment_id":open.environment_id,"target":target,"worker_identity":open.worker_identity,"startup_timeout_ms":open.startup_timeout_ms,"wait_ms":open.wait_ms}),
                 )
             }
             Self::Exec {

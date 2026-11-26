@@ -9,6 +9,7 @@ impl ServiceHost {
             #[cfg(test)]
             history: super::tests::test_history(),
             management_bind: None,
+            node_gateway: Default::default(),
             service_instance: format!("service-{}", uuid::Uuid::new_v4()),
             state: Arc::new(Mutex::new(ServiceState::default())),
             supervisor,
@@ -45,6 +46,11 @@ impl ServiceHost {
     pub fn with_installed_process_workers() -> Result<Self, ServiceError> {
         let mut host = Self::new(Arc::new(ProcessWorkerSupervisor::new_installed_service()?));
         host.history = HistoryStore::installed()?;
+        host.node_gateway = Arc::new(node_gateway::Gateway::installed(
+            install::windows_service_paths_for_root(None)?
+                .etc_dir
+                .join("node-gateway.json"),
+        ));
         Ok(host)
     }
 
@@ -162,6 +168,19 @@ impl ServiceHost {
         spec: MethodSpec,
         params: Option<Value>,
     ) -> Result<Value, ServiceError> {
+        if matches!(
+            spec.route,
+            MethodRoute::Session | MethodRoute::Debug | MethodRoute::Recording
+        ) && !matches!(spec.name.as_str(), "session.open" | "debug.session.create")
+            && params
+                .as_ref()
+                .and_then(|p| p.get("environment_id"))
+                .is_some_and(|id| id != "local")
+        {
+            return Err(ServiceError::Rpc(
+                "select the remote environment when opening a dump session".into(),
+            ));
+        }
         let incoming_id = params.as_ref().and_then(|p| {
             extract_ref_id_field(p, "session_id")
                 .or_else(|| extract_ref_id_field(p, "recording_id"))
@@ -199,6 +218,7 @@ impl ServiceHost {
         match spec.route {
             MethodRoute::Workspace => self.workspace_request(name, params.unwrap_or_default()),
             MethodRoute::Service => match name {
+                "environment.list" => self.node_gateway.status(&self.history),
                 "service.health" => self.service_health(),
                 "service.info" => self.service_info(),
                 "service.update" => self.service_update(params),

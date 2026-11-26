@@ -130,6 +130,15 @@ impl ServiceHost {
                     "unsupported backend; session.open currently supports dbgeng".into(),
                 ));
             }
+            if params.get("environment_id").is_some_and(|v| v != "local") {
+                let id = params["environment_id"]
+                    .as_str()
+                    .ok_or_else(|| ServiceError::Rpc("invalid environment_id".into()))?;
+                if self.node_gateway.active_dump_node(id).is_none() {
+                    return Err(ServiceError::Rpc("remote dump node unavailable".into()));
+                }
+                super::dump_session::action(&legacy, &params)?;
+            }
             self.resolve_input_artifact(&mut params)?;
             parse_debug_session_create_params(Some(params.clone()))?
                 .target
@@ -243,6 +252,21 @@ impl ServiceHost {
                     .ok_or_else(|| ServiceError::SessionNotFound(sid.to_string()))?,
             )
         };
+        let remote = summary
+            .as_ref()
+            .is_some_and(|s| s.backend_environment.id != "local");
+        if summary.as_ref().is_some_and(|s| {
+            params
+                .get("environment_id")
+                .is_some_and(|v| v != s.backend_environment.id.as_str())
+        }) {
+            return Err(ServiceError::Rpc(
+                "environment_id conflicts with the session binding".into(),
+            ));
+        }
+        if remote {
+            super::dump_session::action(&legacy, &params)?;
+        }
         if !control && legacy != "debug.session.create" {
             if registry.closing.contains_key(sid.id.as_str()) {
                 return Err(ServiceError::SessionBusy(format!("session_closing: {sid}")));
@@ -250,15 +274,18 @@ impl ServiceHost {
             if registry.busy.contains_key(sid.id.as_str()) {
                 return Err(ServiceError::SessionBusy(sid.to_string()));
             }
-            let session = self.reusable_debug_session(&sid)?;
-            if self
-                .supervisor
-                .snapshot(&session.worker)
-                .is_some_and(|s| s.context["engine"]["state"] == "waiting_for_event")
-            {
-                return Err(ServiceError::Rpc(
-                    "target_running; observe or interrupt before executing another command".into(),
-                ));
+            if !remote {
+                let session = self.reusable_debug_session(&sid)?;
+                if self
+                    .supervisor
+                    .snapshot(&session.worker)
+                    .is_some_and(|s| s.context["engine"]["state"] == "waiting_for_event")
+                {
+                    return Err(ServiceError::Rpc(
+                        "target_running; observe or interrupt before executing another command"
+                            .into(),
+                    ));
+                }
             }
         }
         if let Some(summary) = &summary {
@@ -429,6 +456,16 @@ impl ServiceHost {
     }
 
     fn run_execution_action(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
+        let sid = &self.execution_scope.as_ref().unwrap().session_id;
+        let summary = self
+            .lock_state()?
+            .summaries
+            .get(sid.id.as_str())
+            .cloned()
+            .ok_or_else(|| ServiceError::SessionNotFound(sid.to_string()))?;
+        if summary.backend_environment.id != "local" {
+            return self.run_dump_action(summary, method, params);
+        }
         match method {
             "debug.session.create" => self.debug_session_create(Some(params)),
             "debug.eval" => self.debug_eval(Some(params)),
@@ -784,7 +821,12 @@ impl ServiceHost {
         let after = params.get("after_seq").and_then(Value::as_u64);
         let deadline = Instant::now() + Duration::from_millis(budget);
         loop {
-            let value = self.execution_value(&id)?;
+            let value = match self.execution_value(&id) {
+                Err(ServiceError::OperationNotFound(_)) => {
+                    return Ok(super::dump_receipt::Archived::find(&self.history, &id)?.value());
+                }
+                other => other?,
+            };
             if after
                 .map(|seq| value["sequence"].as_u64().unwrap_or(0) > seq)
                 .unwrap_or(budget == 0)
@@ -945,6 +987,15 @@ impl ServiceHost {
         {
             return Err(ServiceError::Rpc("unsupported backend".into()));
         }
+        let text = if session
+            .as_ref()
+            .and_then(|s| s["backend_environment"]["id"].as_str())
+            .is_some_and(|id| id != "local")
+        {
+            "Node minidump diagnostics: use session.exec with r, r rip, k, lm or ~. Read verified output with execution.read; close with session.close. Reuse the execution ID after a network interruption."
+        } else {
+            text
+        };
         Ok(json!({"backend":"dbgeng","topic":topic,"text":text,"session":session}))
     }
 

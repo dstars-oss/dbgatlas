@@ -384,7 +384,7 @@ impl ServiceHost {
             if let Some(value) = result.get("target_process").filter(|v| !v.is_null()) {
                 let mut process: dbgatlas_model::ProcessInstance =
                     serde_json::from_value(value.clone())?;
-                process.environment_id = session.control_environment.id.clone();
+                process.environment_id = session.backend_environment.id.clone();
                 session.target.process = Some(process);
             }
             self.persist_session(session)?;

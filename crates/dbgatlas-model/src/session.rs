@@ -51,6 +51,11 @@ pub struct Environment {
     pub os: Option<String>,
     pub architecture: Option<String>,
 }
+impl Default for Environment {
+    fn default() -> Self {
+        Self::local("")
+    }
+}
 impl Environment {
     /// The local execution-environment alias; boot and service identities remain separate.
     pub fn local(_service_instance: &str) -> Self {
@@ -176,6 +181,8 @@ pub struct Session {
     pub workspace: WorkspaceRef,
     pub service_instance: String,
     pub control_environment: Environment,
+    #[serde(default)]
+    pub backend_environment: Environment,
     pub lifecycle: SessionLifecycle,
     pub connection: ConnectionState,
     pub worker: Option<WorkerBinding>,
