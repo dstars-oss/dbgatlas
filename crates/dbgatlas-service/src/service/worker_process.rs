@@ -480,6 +480,7 @@ pub(super) fn debug_target_kind(target: &DebugTarget) -> &'static str {
         DebugTarget::File { .. } => "dump_file",
         DebugTarget::Attach { .. } => "attach",
         DebugTarget::Launch { .. } => "launch",
+        DebugTarget::Kdnet(_) => "kdnet",
     }
 }
 

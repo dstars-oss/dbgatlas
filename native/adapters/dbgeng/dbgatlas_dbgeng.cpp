@@ -8,14 +8,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -278,6 +282,7 @@ struct DbgEngSession final {
     ComPtr<IDebugDataSpaces> data_spaces;
     bool detach_processes_on_close = false;
     bool unpublished_launch = false;
+    bool kdnet = false;
     std::shared_ptr<InteractionState> interaction;
     std::unique_ptr<SessionEventCallbacks> events;
     std::unique_ptr<SessionOutputCallbacks> output;
@@ -303,7 +308,7 @@ struct DbgEngSession final {
             if (detach_processes_on_close) {
                 client->DetachProcesses();
             }
-            client->EndSession(DEBUG_END_PASSIVE);
+            client->EndSession(kdnet ? DEBUG_END_ACTIVE_DETACH : DEBUG_END_PASSIVE);
         }
     }
 };
@@ -772,7 +777,7 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_abi_version(DA_DbgEngVersion* out) {
         out->struct_size = sizeof(DA_DbgEngVersion);
         out->flags = 0;
         out->abi_major = 0;
-        out->abi_minor = 7;
+        out->abi_minor = 8;
         out->abi_patch = 0;
         g_last_error.clear();
         return DA_DBGENG_OK;
@@ -790,6 +795,72 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_load_runtime(const char* dbgeng_dir_utf8) {
             g_last_error.clear();
         }
         return status;
+#endif
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_kdnet(
+    uint16_t port, const char* key, uint32_t attach_timeout_ms, DA_DbgEngSessionHandle** out_handle) {
+    return guard([&]() -> int32_t {
+        if (!out_handle) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "session handle pointer is null");
+        *out_handle = nullptr;
+        if (!port || !key || !*key || !attach_timeout_ms) {
+            return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "KDNET port, key and attach timeout are required");
+        }
+#ifndef _WIN32
+        return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng is only available on Windows");
+#else
+        std::unique_ptr<DbgEngSession> session;
+        int32_t status = create_session(session);
+        if (status != DA_DBGENG_OK) return status;
+        HRESULT hr = session->control->AddEngineOptions(DEBUG_ENGOPT_INITIAL_BREAK);
+        if (FAILED(hr)) return fail_hr("IDebugControl::AddEngineOptions(initial break)", hr);
+        std::string connection = "net:port=" + std::to_string(port) + ",key=" + key;
+        hr = session->client->AttachKernel(DEBUG_ATTACH_KERNEL_CONNECTION, connection.c_str());
+        SecureZeroMemory(connection.data(), connection.size());
+        if (hr != S_OK) return fail_hr("IDebugClient::AttachKernel(KDNET)", hr);
+        session->kdnet = true;
+        // DbgEng requires an infinite kernel event wait. The deadline requests
+        // an exit from the wait on another thread without breaking the target.
+        std::mutex mutex;
+        std::condition_variable wakeup;
+        bool finished = false;
+        bool exit_requested = false;
+        auto watchdog = std::jthread([&] {
+            std::unique_lock lock(mutex);
+            if (wakeup.wait_for(lock, std::chrono::milliseconds(attach_timeout_ms), [&] { return finished; })) return;
+            while (!finished) {
+                lock.unlock();
+                const HRESULT interrupt = session->control->SetInterrupt(DEBUG_INTERRUPT_EXIT);
+                if (interrupt != E_PENDING) {
+                    exit_requested = SUCCEEDED(interrupt);
+                    return;
+                }
+                lock.lock();
+                wakeup.wait_for(lock, std::chrono::milliseconds(5), [&] { return finished; });
+            }
+        });
+        hr = session->control->WaitForEvent(0, INFINITE);
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        wakeup.notify_one();
+        watchdog.join();
+        if (hr == E_PENDING) {
+            return fail(DA_DBGENG_ERR_INTERNAL, "KDNET attach timed out waiting for the target's first event");
+        }
+        if (hr != S_OK) return fail_hr("IDebugControl::WaitForEvent(KDNET attach)", hr);
+        if (exit_requested) session->control->GetInterrupt();
+        ULONG debug_class = 0, qualifier = 0;
+        hr = session->control->GetDebuggeeType(&debug_class, &qualifier);
+        if (FAILED(hr)) return fail_hr("IDebugControl::GetDebuggeeType", hr);
+        if (debug_class != DEBUG_CLASS_KERNEL || qualifier != DEBUG_KERNEL_CONNECTION) {
+            return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng did not identify a live kernel connection");
+        }
+        *out_handle = reinterpret_cast<DA_DbgEngSessionHandle*>(session.release());
+        g_last_error.clear();
+        return DA_DBGENG_OK;
 #endif
     });
 }
@@ -1176,6 +1247,8 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_state(DA_DbgEngSessionHandle* handle,
             default: break;
             }
         }
+        // A KDNET target has no corresponding process or thread on this host.
+        if (session.kdnet) return DA_DBGENG_OK;
         // Resolving a user dump's scope frame can synchronously fetch PDBs.
         // This snapshot is on the reply path even for open and register reads.
         ULONG debug_class = 0, qualifier = 0;
@@ -1227,7 +1300,7 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_detach(DA_DbgEngSessionHandle* handle
             }
             session.detach_processes_on_close = false;
         }
-        const HRESULT hr = session.client->EndSession(DEBUG_END_PASSIVE);
+        const HRESULT hr = session.client->EndSession(session.kdnet ? DEBUG_END_ACTIVE_DETACH : DEBUG_END_PASSIVE);
         if (FAILED(hr)) return fail_hr("IDebugClient::EndSession", hr);
         session.client.reset();
 #endif

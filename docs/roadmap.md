@@ -20,6 +20,8 @@
 
 ## Implemented lifecycle boundaries
 
+For two-host KDNET on Windows, `session.open` starts a dedicated DbgEng worker on the debugger host. The installed MCP service connected to NT10, interrupted it, read the processor and kernel stack, resumed it and retrieved archived output after closing the session. See the [NT10 validation](iteration-7-kernel-validation.md).
+
 - Active sessions have one dedicated worker instance. No pools, reuse, transparent restart or migration.
 - Controller, worker and target environment fields are separate. `local` is the default alias; unknown boot identity stays null and service_instance remains distinct.
 - Normal close preserves targets; forced cleanup verifies local process creation evidence on a retained handle. Attached targets are not registered as owned.
@@ -41,7 +43,7 @@ Real Codex app-server MCP calls cover discovery, short/long commands, output rea
 
 Execution get/read and retry keys retain only this service instance's runtime association. `execution.list` reads persisted facts and projects old unfinished records as unknown; this does not restore a debugger after restart. Historical executions and their updates are stored in the controller catalog.
 
-Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. Remote backends, stable target matching and Linux remain planned.
+Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. Stable target matching and Linux remain planned.
 
 ## Validation evidence
 

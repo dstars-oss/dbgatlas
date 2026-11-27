@@ -423,7 +423,7 @@ fn execution_descriptors() -> Vec<Value> {
             "session.open",
             "Open a dbgeng session. The service owns opening after the wait budget expires; use the returned session/execution IDs to observe it. Do not automatically replay a launch after losing its response.",
             schema(
-                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"local, or an online environment with dump.diagnostics.v1; use a provisioned .dmp filename on that node"},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
+                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"local for KDNET, or an online environment with dump.diagnostics.v1 for a provisioned .dmp filename"},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
                 json!(["project_root", "target"]),
             ),
         ),
@@ -461,7 +461,7 @@ fn execution_descriptors() -> Vec<Value> {
         ),
         mcp_tool(
             "session.close",
-            "Close cooperatively and preserve the target. A short wait can return closing; repeated close returns the same execution. Use explicit kill if the backend cannot cooperate.",
+            "Close the session and preserve the target. Resume a stopped KDNET target before closing. A short wait can return closing; repeated close returns the same execution. Use explicit kill for forced cleanup.",
             schema(
                 json!({"session_id":reference,"wait_ms":wait}),
                 json!(["session_id"]),
@@ -584,6 +584,16 @@ fn debug_target_schema() -> Value {
                     }
                 },
                 "required": ["kind", "executable"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "const": "kdnet" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "key_file": { "type": "string", "description": "Absolute path on the Windows debugger host to a file containing only the KDNET key." }
+                },
+                "required": ["kind", "port", "key_file"],
+                "additionalProperties": false
             }
         ]
     })

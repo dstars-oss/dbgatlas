@@ -465,6 +465,8 @@ struct ManagedSession {
     worker: WorkerHandle,
     #[serde(skip)]
     request_lock: Arc<Mutex<()>>,
+    #[serde(skip)]
+    kdnet_interrupt_epoch: Arc<std::sync::atomic::AtomicU64>,
     created_at: Timestamp,
     updated_at: Timestamp,
     last_operation: Option<OperationRef>,

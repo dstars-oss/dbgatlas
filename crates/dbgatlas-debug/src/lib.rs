@@ -15,6 +15,8 @@ pub enum DebugError {
     AttachCurrentProcess,
     #[error("launch argument contains a NUL byte")]
     ArgumentContainsNul,
+    #[error("KDNET port must be greater than zero and key_file must be an absolute path")]
+    InvalidKdnetTarget,
     #[error("debug command must not be empty")]
     EmptyCommand,
     #[error("symbol path must not be empty")]
@@ -51,6 +53,14 @@ pub enum DebugTarget {
         #[serde(default)]
         args: Vec<String>,
     },
+    Kdnet(KdnetTarget),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KdnetTarget {
+    pub port: u16,
+    pub key_file: PathBuf,
 }
 
 impl DebugTarget {
@@ -62,6 +72,13 @@ impl DebugTarget {
                 Ok(Self::Attach { pid, mode })
             }
             Self::Launch { executable, args } => validate_launch_target(&executable, args),
+            Self::Kdnet(target) => {
+                validate_path(&target.key_file)?;
+                if target.port == 0 || !target.key_file.is_absolute() {
+                    return Err(DebugError::InvalidKdnetTarget);
+                }
+                Ok(Self::Kdnet(target))
+            }
         }
     }
 }
@@ -368,6 +385,26 @@ mod tests {
             }
             .validate(),
             Err(DebugError::ArgumentContainsNul)
+        ));
+    }
+}
+#[test]
+fn kdnet_target_uses_a_host_key_file() {
+    let path = std::env::current_dir().unwrap().join("nt10.key");
+    let input = serde_json::json!({"kind":"kdnet","port":50000,"key_file":path});
+    let target = serde_json::from_value::<DebugTarget>(input.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(serde_json::to_value(target).unwrap(), input);
+
+    let mut unexpected = input;
+    unexpected["key"] = serde_json::json!("0.0.0.0");
+    assert!(serde_json::from_value::<DebugTarget>(unexpected).is_err());
+    for (port, key_file) in [(0, path), (50000, PathBuf::from("relative.key"))] {
+        assert!(matches!(
+            DebugTarget::Kdnet(KdnetTarget { port, key_file }).validate(),
+            Err(DebugError::InvalidKdnetTarget)
         ));
     }
 }

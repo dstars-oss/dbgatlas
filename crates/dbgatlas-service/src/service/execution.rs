@@ -583,6 +583,22 @@ impl ServiceHost {
             {
                 registry.busy.remove(job.scope.session_id.id.as_str());
             }
+            if error.is_some()
+                && job.action == "session.close"
+                && registry.closing.get(job.scope.session_id.id.as_str())
+                    == Some(&job.scope.operation_id)
+                && self.lock_state().is_ok_and(|state| {
+                    state
+                        .summaries
+                        .get(job.scope.session_id.id.as_str())
+                        .is_some_and(|session| {
+                            session.target.kind == "kernel"
+                                && session.lifecycle == dbgatlas_model::SessionLifecycle::Active
+                        })
+                })
+            {
+                registry.closing.remove(job.scope.session_id.id.as_str());
+            }
         }
         {
             let mut state = job.state.lock().unwrap();

@@ -34,6 +34,10 @@ pub enum DbgEngError {
     NonUtf8RuntimePath,
     #[error("DbgEng runtime candidates failed: {0}")]
     RuntimeCandidatesFailed(String),
+    #[error("KDNET key file must contain four dot-separated base-36 numbers")]
+    InvalidKdnetKey,
+    #[error("could not read KDNET key file: {0}")]
+    KdnetKeyFile(#[source] std::io::Error),
     #[error("debug command must not be empty")]
     EmptyCommand,
     #[error("symbol path must not be empty")]
@@ -75,6 +79,67 @@ pub struct EngineState {
 }
 
 impl DbgEngSession {
+    #[cfg(windows)]
+    pub fn open_kdnet(
+        port: u16,
+        key_file: &Path,
+        attach_timeout_ms: u32,
+        dbgeng_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, DbgEngError> {
+        use std::io::Read;
+
+        let mut key = String::new();
+        std::fs::File::open(key_file)
+            .and_then(|file| file.take(128).read_to_string(&mut key))
+            .map_err(DbgEngError::KdnetKeyFile)?;
+        let key = key.trim_start_matches('\u{feff}').trim();
+        let parts = key.split('.');
+        if parts.clone().count() != 4
+            || !parts.clone().all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    && u64::from_str_radix(part, 36).is_ok()
+            })
+        {
+            return Err(DbgEngError::InvalidKdnetKey);
+        }
+        let key = std::ffi::CString::new(key)?;
+        if dbgeng_dirs.is_empty() {
+            load_runtime(None)?;
+        } else {
+            let mut errors = Vec::new();
+            for dir in dbgeng_dirs {
+                match load_runtime(Some(dir)) {
+                    Ok(()) => break,
+                    Err(error) => errors.push(format!("{}: {error}", dir.display())),
+                }
+            }
+            if errors.len() == dbgeng_dirs.len() {
+                return Err(DbgEngError::RuntimeCandidatesFailed(errors.join("; ")));
+            }
+        }
+        let mut handle = std::ptr::null_mut();
+        let status = unsafe {
+            dbgatlas_dbgeng_sys::da_dbgeng_session_open_kdnet(
+                port,
+                key.as_ptr(),
+                attach_timeout_ms,
+                &mut handle,
+            )
+        };
+        session_from_status(handle, status)
+    }
+
+    #[cfg(not(windows))]
+    pub fn open_kdnet(
+        _port: u16,
+        _key_file: &Path,
+        _attach_timeout_ms: u32,
+        _dbgeng_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, DbgEngError> {
+        Err(DbgEngError::UnsupportedPlatform)
+    }
+
     /// Commit a launch only after the execution owner has durably registered its target.
     pub fn commit_launch(&self) -> Result<(), DbgEngError> {
         #[cfg(windows)]

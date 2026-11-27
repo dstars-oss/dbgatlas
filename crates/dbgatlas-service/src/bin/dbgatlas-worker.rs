@@ -145,6 +145,8 @@ struct WorkerState {
     recording: Option<dbgatlas_service::RecordingExecutor>,
     ownership_file: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     file_target: bool,
+    kdnet_target: bool,
+    kdnet_wait_failed: bool,
     observation_only: bool,
     normal_exit: bool,
     expected_session_id: String,
@@ -189,6 +191,8 @@ impl WorkerState {
             recording: None,
             ownership_file: std::sync::Arc::new(std::sync::Mutex::new(None)),
             file_target: false,
+            kdnet_target: false,
+            kdnet_wait_failed: false,
             observation_only: false,
             normal_exit: false,
             expected_session_id,
@@ -242,8 +246,9 @@ impl WorkerState {
             WorkerRequest::StartDebugSession {
                 target,
                 artifact_dir,
+                kdnet_attach_timeout_ms,
                 ..
-            } => self.start_session(target, &artifact_dir),
+            } => self.start_session(target, &artifact_dir, kdnet_attach_timeout_ms),
             WorkerRequest::EvalDebugCommand {
                 session_id,
                 operation_id,
@@ -359,7 +364,7 @@ impl WorkerState {
         let session = self.session.as_ref()?;
         let engine = session.engine_state().ok()?;
         let (status, pid) = (engine.target_state, engine.process_id);
-        if status == 3 {
+        if status == 3 && !self.kdnet_target {
             if let Ok(path) = self.ownership_file.lock() {
                 if let Some(path) = path.as_ref() {
                     let _ = dbgatlas_service::process_identity::release_targets(path);
@@ -367,16 +372,28 @@ impl WorkerState {
             }
         }
         use dbgatlas_model::TargetState;
+        let mut context = serde_json::json!({
+            "thread_id": engine.thread_id,
+            "frame_index": engine.frame_index,
+            "target_control": !self.observation_only && !self.file_target && !self.kdnet_wait_failed,
+        });
+        if self.kdnet_target {
+            context["kdnet_connection"] = serde_json::json!(match status {
+                3 => "disconnected",
+                _ if self.kdnet_wait_failed => "unknown",
+                _ => "connected",
+            });
+        }
         Some(dbgatlas_worker_protocol::WorkerSnapshot {
             sequence: 0,
-            target_process: if self.file_target || pid == 0 {
+            target_process: if self.file_target || self.kdnet_target || pid == 0 {
                 None
             } else {
                 dbgatlas_service::process_identity::inspect(pid).ok()
             },
             target_state: if self.file_target {
                 TargetState::Offline
-            } else if self.observation_only {
+            } else if self.observation_only || self.kdnet_wait_failed {
                 TargetState::Unknown
             } else {
                 match status {
@@ -386,15 +403,21 @@ impl WorkerState {
                 }
             },
             observed_at: Timestamp::now(),
-            context: serde_json::json!({"thread_id":engine.thread_id,"frame_index":engine.frame_index,"target_control":!self.observation_only && !self.file_target}),
+            context,
         })
     }
 
-    fn start_session(&mut self, target: DebugTarget, artifact_dir: &Path) -> WorkerResponse {
+    fn start_session(
+        &mut self,
+        target: DebugTarget,
+        artifact_dir: &Path,
+        kdnet_attach_timeout_ms: Option<u32>,
+    ) -> WorkerResponse {
         if self.session.is_some() || self.recording.is_some() {
             return WorkerResponse::failed("already_open", "worker is already bound");
         }
         self.file_target = matches!(target, DebugTarget::File { .. });
+        self.kdnet_target = matches!(target, DebugTarget::Kdnet(_));
         self.observation_only = matches!(
             target,
             DebugTarget::Attach {
@@ -425,6 +448,12 @@ impl WorkerState {
             DebugTarget::Launch { executable, args } => {
                 DbgEngSession::launch_with_runtimes(executable, &args, &self.dbgeng_dirs)
             }
+            DebugTarget::Kdnet(target) => DbgEngSession::open_kdnet(
+                target.port,
+                &target.key_file,
+                kdnet_attach_timeout_ms.unwrap_or(60_000),
+                &self.dbgeng_dirs,
+            ),
         };
 
         match opened {

@@ -81,6 +81,8 @@ pub enum WorkerRequest {
         session_id: SessionRef,
         target: DebugTarget,
         artifact_dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kdnet_attach_timeout_ms: Option<u32>,
     },
     EvalDebugCommand {
         session_id: SessionRef,
@@ -359,6 +361,7 @@ mod tests {
                     path: PathBuf::from("sample.dmp"),
                 },
                 artifact_dir: PathBuf::from("artifacts"),
+                kdnet_attach_timeout_ms: None,
             },
             WorkerRequest::EvalDebugCommand {
                 session_id: session_id.clone(),

@@ -90,6 +90,7 @@ impl ServiceHost {
                         state: DebugSessionState::Error,
                         worker: worker.clone(),
                         request_lock: Arc::new(Mutex::new(())),
+                        kdnet_interrupt_epoch: Default::default(),
                         created_at: now,
                         updated_at: now,
                         last_operation: Some(operation_id.clone()),
@@ -124,6 +125,7 @@ impl ServiceHost {
             state: DebugSessionState::Ready,
             worker,
             request_lock: Arc::new(Mutex::new(())),
+            kdnet_interrupt_epoch: Default::default(),
             created_at: now,
             updated_at: now,
             last_operation: Some(operation_id.clone()),
@@ -222,6 +224,17 @@ impl ServiceHost {
         }
         let params: Params = parse_params(params)?;
         let session = self.reusable_debug_session(&params.session_id)?;
+        let kdnet = matches!(session.target, Some(DebugTarget::Kdnet(_)));
+        let _guard = if kdnet {
+            Some(
+                session
+                    .request_lock
+                    .try_lock()
+                    .map_err(|_| ServiceError::SessionBusy(params.session_id.to_string()))?,
+            )
+        } else {
+            None
+        };
         let observation = self
             .supervisor
             .snapshot(&session.worker)
@@ -257,6 +270,11 @@ impl ServiceHost {
         )?;
         let delivered = self.supervisor.interrupt_worker(&session.worker, epoch);
         let accepted = delivered.as_ref().is_ok_and(|result| result.accepted);
+        if kdnet && (accepted || delivered.is_err()) {
+            session
+                .kdnet_interrupt_epoch
+                .store(epoch, std::sync::atomic::Ordering::Relaxed);
+        }
         let summary = match &delivered {
             Ok(result) => result.code.clone(),
             Err(error) => error.to_string(),
@@ -329,6 +347,28 @@ impl ServiceHost {
         {
             return Err(ServiceError::SessionNotFound(params.session_id.to_string()));
         }
+        let close_kdnet = matches!(mode, SessionFinishMode::Close)
+            && matches!(session.target, Some(DebugTarget::Kdnet(_)));
+        let kdnet_snapshot = if close_kdnet {
+            let interrupted_epoch = session
+                .kdnet_interrupt_epoch
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let snapshot = self.supervisor.snapshot(&session.worker).filter(|obs| {
+                obs.target_state == dbgatlas_model::TargetState::Running
+                    && obs.context["engine"]["state"] == "waiting_for_event"
+                    && obs.context["engine"]["epoch"]
+                        .as_u64()
+                        .is_some_and(|epoch| epoch != interrupted_epoch)
+            });
+            let Some(snapshot) = snapshot else {
+                return Err(ServiceError::Rpc(
+                    "KDNET close requires a running target; resume it with g before closing".into(),
+                ));
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         let operation_id = self.action_operation_id();
         let capability = if matches!(mode, SessionFinishMode::Close) {
             "debug.session.close"
@@ -348,10 +388,15 @@ impl ServiceHost {
             .summaries
             .get_mut(session.session_id.id.as_str())
         {
+            if let Some(snapshot) = kdnet_snapshot {
+                super::session_model::apply_snapshot(summary, snapshot);
+            }
             summary.lifecycle = dbgatlas_model::SessionLifecycle::Closing;
             self.persist_session(summary)?;
         }
-        let result = if matches!(mode, SessionFinishMode::Kill) {
+        let result = if close_kdnet || matches!(mode, SessionFinishMode::Kill) {
+            // KDNET can stay in WaitForEvent after DEBUG_INTERRUPT_EXIT. Dispose
+            // of the dedicated host debugger while the external kernel is running.
             self.supervisor.kill_worker(&session.worker)
         } else {
             match self.supervisor.request_worker(
@@ -391,12 +436,15 @@ impl ServiceHost {
         } else {
             OperationStatus::Failed
         };
+        let detail = if close_kdnet {
+            "KDNET debugger worker exited; target was last observed running".into()
+        } else {
+            format!("{capability} complete")
+        };
         self.finish_operation_in_memory(
             &operation_id,
             status.clone(),
-            message
-                .clone()
-                .unwrap_or_else(|| format!("{capability} complete")),
+            message.clone().unwrap_or_else(|| detail.clone()),
             vec![],
             None,
         )?;
@@ -409,7 +457,7 @@ impl ServiceHost {
                 capability: capability.into(),
                 status,
                 created_at: Timestamp::now(),
-                summary: message.unwrap_or_else(|| format!("{capability} complete")),
+                summary: message.unwrap_or(detail),
                 artifacts: vec![],
                 raw_output: None,
             },
@@ -467,20 +515,42 @@ impl ServiceHost {
                     break;
                 }
             };
+            let kdnet_attach_timeout_ms =
+                matches!(&request.target, DebugTarget::Kdnet(_)).then(|| {
+                    request
+                        .startup_timeout_ms
+                        .unwrap_or(60_000)
+                        .clamp(1, u32::MAX as u64) as u32
+                });
             let response = self
                 .start_open_operation(workspace, operation_id, session_id, &worker, "dbgeng")
                 .and_then(|()| {
-                    self.supervisor.request_worker(
-                        &worker,
-                        WorkerRequest::StartDebugSession {
-                            session_id: session_id.clone(),
-                            target: request.target.clone(),
-                            artifact_dir: session_dir.into(),
-                        },
-                    )
+                    let message = WorkerRequest::StartDebugSession {
+                        session_id: session_id.clone(),
+                        target: request.target.clone(),
+                        artifact_dir: session_dir.into(),
+                        kdnet_attach_timeout_ms,
+                    };
+                    if let Some(timeout_ms) = kdnet_attach_timeout_ms {
+                        self.supervisor.request_worker_with_timeout(
+                            &worker,
+                            message,
+                            Duration::from_millis(u64::from(timeout_ms) + 10_000),
+                        )
+                    } else {
+                        self.supervisor.request_worker(&worker, message)
+                    }
                 });
             let retry_safe = matches!(response, Ok(WorkerResponse::Failed { .. }))
-                && !matches!(request.target, DebugTarget::Launch { .. });
+                && !matches!(
+                    request.target,
+                    DebugTarget::Launch { .. } | DebugTarget::Kdnet(_)
+                );
+            if response.is_err() && kdnet_attach_timeout_ms.is_some() {
+                result
+                    .failures
+                    .push("KDNET open did not report completion; target state is unknown".into());
+            }
             match response {
                 Ok(WorkerResponse::Ok { writes, .. }) => {
                     result.worker = Some(worker);

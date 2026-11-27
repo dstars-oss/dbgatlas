@@ -459,7 +459,14 @@ pub(super) fn run(
             let session = worker.session.as_ref().unwrap();
             let wait_result = session.wait_event(epoch)?;
             session.end_activity(epoch)?;
-            shared.lock().unwrap().active = None;
+            let closing = {
+                let mut state = shared.lock().unwrap();
+                state.active = None;
+                state.closing || state.stop
+            };
+            if worker.kdnet_target && wait_result != 0 && !closing {
+                worker.kdnet_wait_failed = true;
+            }
             let snapshot = if wait_result == 0x8000000au32 as i32 {
                 // EXIT can leave live execution running behind a synthetic BREAK.
                 // Do not query thread/scope APIs in this transient engine state.
@@ -467,6 +474,10 @@ pub(super) fn run(
                 if let Some(snapshot) = state.snapshot.as_mut() {
                     if snapshot.target_state != dbgatlas_model::TargetState::Offline {
                         snapshot.target_state = dbgatlas_model::TargetState::Unknown;
+                    }
+                    if worker.kdnet_wait_failed {
+                        snapshot.context["kdnet_connection"] = serde_json::json!("unknown");
+                        snapshot.context["target_control"] = serde_json::json!(false);
                     }
                     snapshot.context["engine"]["state"] = serde_json::json!("idle");
                     snapshot.context["engine"]["epoch"] = serde_json::Value::Null;

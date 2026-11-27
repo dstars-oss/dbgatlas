@@ -107,6 +107,7 @@ impl DumpNode {
                     WorkerRequest::StartDebugSession {
                         session_id: sid.clone(),
                         target: DebugTarget::File { path },
+                        kdnet_attach_timeout_ms: None,
                         artifact_dir: dir,
                     },
                     timeout,

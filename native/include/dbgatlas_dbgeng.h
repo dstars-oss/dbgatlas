@@ -111,6 +111,8 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_detach(DA_DbgEngSessionHandle* handle
 
 DA_DBGENG_EXPORT int32_t da_dbgeng_abi_version(DA_DbgEngVersion* out);
 DA_DBGENG_EXPORT int32_t da_dbgeng_load_runtime(const char* dbgeng_dir_utf8);
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_kdnet(
+    uint16_t port, const char* key, uint32_t attach_timeout_ms, DA_DbgEngSessionHandle** out_handle);
 DA_DBGENG_EXPORT void da_dbgeng_release_view(void* owner);
 DA_DBGENG_EXPORT int32_t da_dbgeng_last_error(
     char* buffer,

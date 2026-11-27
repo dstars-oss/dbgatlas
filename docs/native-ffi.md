@@ -42,6 +42,7 @@ typedef struct DA_DbgEngSessionHandle DA_DbgEngSessionHandle;
 最小 session ABI 包括：
 
 - `da_dbgeng_load_runtime(dbgeng_dir_utf8)`
+- `da_dbgeng_session_open_kdnet(port, key, attach_timeout_ms, out_handle)`：在调试主机上打开 KDNET 会话，等待远端内核的初始事件并核对目标类型。连接超时由独立线程请求退出事件等待。
 - `da_dbgeng_session_open_file(path_utf8, out_handle)`
 - `da_dbgeng_session_attach_process(pid, out_handle)`
 - `da_dbgeng_session_execute(handle, command_utf8, out_text)`

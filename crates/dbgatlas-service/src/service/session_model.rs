@@ -64,15 +64,14 @@ impl ServiceHost {
             worker: None,
             target: TargetBinding {
                 revision: 1,
-                kind: if file {
-                    "file"
-                } else if target_kind == "monitor" {
-                    "monitor"
-                } else {
-                    "process"
+                kind: match target_kind.as_str() {
+                    "file" => "file",
+                    "monitor" => "monitor",
+                    "kdnet" => "kernel",
+                    _ => "process",
                 }
                 .into(),
-                environment: (!file).then_some(env),
+                environment: (!file && target_kind != "kdnet").then_some(env),
                 process: None,
                 location,
                 created_by_session: target_kind == "launch",
@@ -525,7 +524,10 @@ impl ServiceHost {
     }
 }
 
-fn apply_snapshot(session: &mut Session, mut snapshot: dbgatlas_worker_protocol::WorkerSnapshot) {
+pub(super) fn apply_snapshot(
+    session: &mut Session,
+    mut snapshot: dbgatlas_worker_protocol::WorkerSnapshot,
+) {
     if session.lifecycle.is_terminal() {
         return;
     }
@@ -548,11 +550,22 @@ fn apply_snapshot(session: &mut Session, mut snapshot: dbgatlas_worker_protocol:
         session.target.process = None;
         session.target.created_by_session = false;
     }
+    if session.target.kind == "kernel" {
+        session.connection = match snapshot.context["kdnet_connection"].as_str() {
+            Some("connected") => ConnectionState::Connected,
+            Some("disconnected") => ConnectionState::Disconnected,
+            _ => ConnectionState::Unknown,
+        };
+    }
     session.target_state = StateObservation {
         state: snapshot.target_state,
         observed_at: snapshot.observed_at,
         source: "backend_api".into(),
-        last_known: Some(session.target_state.state),
+        last_known: if session.target_state.state == TargetState::Unknown {
+            session.target_state.last_known
+        } else {
+            Some(session.target_state.state)
+        },
     };
     session.context = snapshot.context;
     session.updated_at = Timestamp::now();
