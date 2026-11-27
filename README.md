@@ -1,24 +1,27 @@
 # DbgAtlas
 
-DbgAtlas gives AI clients and developers a Windows debugger they can drive through MCP or the CLI. Open a session, run a command, and use its execution ID to check progress or read the output later. The controller keeps a searchable history across sessions.
+DbgAtlas lets AI clients and developers run native DbgEng commands on Windows and GDB commands on Linux through MCP or the CLI. Open a session, run a command, and use its execution ID to check progress or read the output later. Within a project, sessions opened on the same verified target share a searchable history while keeping their own debugger state.
 
 ## Architecture
 
-Each debug session has a dedicated `dbgatlas-worker.exe` on the machine that hosts the debugger. For a remote minidump, the Windows service `DbgAtlasNode` connects outbound over TLS and starts the same worker on the node. The dump stays on that machine. The controller acknowledges the result after saving the node's receipt in the project workspace and registering it in SQLite.
+The CLI, MCP clients, and management page connect to `dbgatlas service`. On Windows, each session has a dedicated worker on the debugger host. A registered Windows node connects outbound over TLS and starts the worker on the node, where the target process or dump resides. For two-host kernel debugging, DbgEng runs on the debugger host and connects to the target over KDNET. On Linux, the local service starts one GDB/MI process per session.
 
-![Local and remote Windows minidump sessions, with a dedicated worker on each host and results returned to the controller](docs/node-dump-architecture.png)
+The controller indexes sessions, executions, and artifacts in SQLite and stores full output in the project workspace. It acknowledges a remote result after saving the node's receipt and registering it in the catalog.
 
-[Editable draw.io diagram](docs/node-dump-architecture.drawio) · [Architecture specification](docs/architecture.md)
+![DbgAtlas service routes sessions to local Windows workers, registered Windows nodes, or local Linux GDB. SQLite holds history and the project workspace holds output files.](docs/runtime-architecture.png)
 
-| Capability | Local Windows host | Registered Windows node |
+[Editable draw.io diagram](docs/runtime-architecture.drawio) · [Architecture specification](docs/architecture.md)
+
+## Validated capabilities
+
+| Debugger environment | What you can do | Validation |
 | --- | --- | --- |
-| Dump analysis | DbgEng commands on local dump files | Read-only diagnostics on a minidump placed on the node. Supports `r` (registers), `r rip` (x64 instruction pointer), `k` (stack), `lm` (modules), and `~` (threads). |
-| Live debugging | Launch or attach to a process, run commands, and interrupt the target | Unavailable |
-| Recording and replay | ETW capture, TTD recording, and replay of `.run` files | Unavailable |
+| Local Windows | Analyze user-mode dumps, launch or attach to processes, and debug a second Windows host's kernel over KDNET. Capture ETW events, record with TTD, and trace a replay back to its recording. | [User mode](docs/iteration-7-user-mode-validation.md) · [KDNET](docs/iteration-7-kernel-validation.md) · [ETW and TTD](docs/iteration-6-local-validation.md) · [Replay provenance](docs/iteration-10-validation.md) |
+| Windows node, default installation | Inspect a minidump with five read-only commands. Use `r` for registers, `r rip` for the x64 instruction pointer, `k` for the stack, `lm` for modules, and `~` for threads. | [Node diagnostics and reconnect](docs/iteration-6-node-validation.md) |
+| Windows node with `--native-debug` | Run native DbgEng commands on a dump, or launch or attach to a process on the node. Set breakpoints, step, continue, and interrupt. After a disconnect, check the original execution ID for the result. | [Local and remote user-mode debugging](docs/iteration-7-user-mode-validation.md) |
+| Local Linux | Launch or attach to one user-mode process in GDB's all-stop mode. Set breakpoints, continue, interrupt, and inspect the stack and memory. | [CentOS 7.9 x86_64 with GDB 10.2](docs/iteration-9-validation.md) |
 
-Symbol resolution uses the debugger host's runtime and symbols, so the same dump can show function names locally and module offsets on a node. The two-host acceptance run covers all five diagnostics, a disconnect after execution, and reading the result after a controller restart. [Validation record](docs/iteration-6-node-validation.md)
-
-## Run a dump session
+## Run a Windows dump session
 
 ### 1. Start the controller
 
@@ -70,6 +73,36 @@ If a wait expires, continue observing the same execution ID. For paged output, p
 ```powershell
 & $dbg session close $session
 ```
+
+## Debug a live process on a Windows node
+
+For native user-mode debugging, run `.\dbgatlas.exe node install --native-debug` in an elevated PowerShell when installing the extracted node package. Check that `environment.list` reports `debug.user_mode.v1`. On the controller, use the project and node ID from the dump example. Replace `1234` with the node-local PID of a process the node's `LocalService` account can debug.
+
+```powershell
+$open = & $dbg session open --project-root $project --environment-id $node --attach 1234 --attach-mode invasive --wait-ms 30000 | ConvertFrom-Json
+```
+
+To launch a new process, use `--launch` with the absolute executable path on the node. Symbols also resolve on the debugger host. [Windows node setup](docs/management-ui.md#在已注册节点上调试-windows-用户态)
+
+## Debug a local Linux process
+
+Put a GDB with asynchronous MI support on the Linux service account's `PATH`, then start `dbgatlas service run` on that host. In a second terminal, open a session with a local project directory and executable.
+
+```sh
+dbgatlas session open --project-root /path/to/project --launch /path/to/program
+```
+
+Use `session get` to check whether the process is running. If it is, use `session interrupt` and confirm it has stopped before reading the stack with `session exec <session-id> 'backtrace'`. [Linux GDB guide](docs/gdb-backend.md)
+
+## Trace a TTD replay back to its recording
+
+On Windows, `recording.ttd` returns a registered artifact for the `.run` file. Use the recording's `project_root` in each MCP call below.
+
+1. Open the replay with `session.open`. Set `target.kind` to `file` and pass the trace's `artifact_ref` from `trace_artifacts` as `target.artifact_ref`.
+2. Call `history.query` with `action="provenance"` and the replay's `session_id`. The entry for the trace in `input_artifacts` identifies the recording session and the execution that produced the file.
+3. Take the `artifact_id` from the trace's `recording_metadata` list and pass it to `history.query` with `action="output"`. The returned `recording.json` contains the target, capture options, timestamps, and warnings.
+
+The recording history and metadata remain readable after the replay closes and the service restarts. [Workspace model](docs/workspace-model.md#从回放查录制) · [TTD replay validation](docs/iteration-10-validation.md)
 
 ## Connect an AI client
 
