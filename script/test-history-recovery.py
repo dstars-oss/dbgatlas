@@ -23,7 +23,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 INDEXES = {
     "executions_time", "executions_session", "executions_status",
-    "artifacts_producer", "history_execution", "history_session",
+    "artifacts_producer", "history_execution", "history_session", "sessions_history_identity",
 }
 TABLES = ("workspaces", "sessions", "executions", "artifacts", "history_entries")
 

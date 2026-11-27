@@ -163,6 +163,10 @@ pub(crate) struct Observation {
     pub lifecycle: SessionLifecycle,
     pub worker: Option<WorkerBinding>,
     pub target_process: Option<ProcessInstance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub process_confirmed: bool,
     pub target_state: StateObservation,
     pub cleanup: CleanupResult,
     pub context: serde_json::Value,
@@ -174,6 +178,8 @@ pub(crate) enum Outcome {
     Opened {
         worker_id: dbgatlas_model::Id,
         process: dbgatlas_model::ProcessInstance,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_sha256: Option<String>,
     },
     Output {
         text: String,

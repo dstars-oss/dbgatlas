@@ -158,6 +158,37 @@ impl DbgEngSession {
         let s = self.engine_state()?;
         Ok((s.target_state, s.process_id))
     }
+
+    #[cfg(windows)]
+    pub fn matches_input_file(&self, file: &std::fs::File) -> Result<bool, DbgEngError> {
+        use std::os::windows::io::AsRawHandle;
+        let mut matches = 0;
+        status_to_result(unsafe {
+            dbgatlas_dbgeng_sys::da_dbgeng_session_matches_input_file(
+                self.handle,
+                file.as_raw_handle() as usize as u64,
+                &mut matches,
+            )
+        })?;
+        Ok(matches != 0)
+    }
+
+    pub fn process_instance(&self) -> Result<Option<(u32, u64)>, DbgEngError> {
+        #[cfg(windows)]
+        {
+            let (mut pid, mut created) = (0, 0);
+            status_to_result(unsafe {
+                dbgatlas_dbgeng_sys::da_dbgeng_session_process_instance(
+                    self.handle,
+                    &mut pid,
+                    &mut created,
+                )
+            })?;
+            Ok((pid != 0 && created != 0).then_some((pid, created)))
+        }
+        #[cfg(not(windows))]
+        Err(DbgEngError::UnsupportedPlatform)
+    }
     #[cfg(windows)]
     pub fn engine_state(&self) -> Result<EngineState, DbgEngError> {
         let mut state = dbgatlas_dbgeng_sys::DA_DbgEngState {
@@ -211,25 +242,43 @@ impl DbgEngSession {
         path: impl AsRef<Path>,
         dbgeng_dirs: &[std::path::PathBuf],
     ) -> Result<Self, DbgEngError> {
-        let path = path_to_cstring(path.as_ref())?;
-        if dbgeng_dirs.is_empty() {
-            load_runtime(None)?;
+        Self::open_input_with_runtimes(path.as_ref(), None, dbgeng_dirs)
+    }
+
+    #[cfg(windows)]
+    pub fn open_input_with_runtimes(
+        path: &Path,
+        file: Option<&std::fs::File>,
+        dbgeng_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, DbgEngError> {
+        use std::os::windows::io::AsRawHandle;
+        let path = path_to_cstring(path)?;
+        let open = || {
             let mut handle = std::ptr::null_mut();
             let status = unsafe {
-                dbgatlas_dbgeng_sys::da_dbgeng_session_open_file(path.as_ptr(), &mut handle)
+                match file {
+                    Some(file) => dbgatlas_dbgeng_sys::da_dbgeng_session_open_input_handle(
+                        path.as_ptr(),
+                        file.as_raw_handle() as usize as u64,
+                        &mut handle,
+                    ),
+                    None => {
+                        dbgatlas_dbgeng_sys::da_dbgeng_session_open_file(path.as_ptr(), &mut handle)
+                    }
+                }
             };
-            return session_from_status(handle, status);
+            session_from_status(handle, status)
+        };
+        if dbgeng_dirs.is_empty() {
+            load_runtime(None)?;
+            return open();
         }
 
         let mut errors = Vec::new();
         for dbgeng_dir in dbgeng_dirs {
             match load_runtime(Some(dbgeng_dir.as_path())) {
                 Ok(()) => {
-                    let mut handle = std::ptr::null_mut();
-                    let status = unsafe {
-                        dbgatlas_dbgeng_sys::da_dbgeng_session_open_file(path.as_ptr(), &mut handle)
-                    };
-                    return session_from_status(handle, status).map_err(|error| {
+                    return open().map_err(|error| {
                         DbgEngError::RuntimeCandidatesFailed(format!(
                             "{}: {error}",
                             dbgeng_dir.display()

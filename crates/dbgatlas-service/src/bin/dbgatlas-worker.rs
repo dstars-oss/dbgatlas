@@ -145,6 +145,7 @@ struct WorkerState {
     recording: Option<dbgatlas_service::RecordingExecutor>,
     ownership_file: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     file_target: bool,
+    history_file_sha256: Option<String>,
     kdnet_target: bool,
     kdnet_wait_failed: bool,
     observation_only: bool,
@@ -191,6 +192,7 @@ impl WorkerState {
             recording: None,
             ownership_file: std::sync::Arc::new(std::sync::Mutex::new(None)),
             file_target: false,
+            history_file_sha256: None,
             kdnet_target: false,
             kdnet_wait_failed: false,
             observation_only: false,
@@ -372,11 +374,28 @@ impl WorkerState {
             }
         }
         use dbgatlas_model::TargetState;
+        let process_instance = if !self.file_target && !self.kdnet_target && pid != 0 {
+            session.process_instance().ok().flatten()
+        } else {
+            None
+        }
+        .filter(|(actual, _)| *actual == pid)
+        .map(|(_, creation_time)| dbgatlas_model::ProcessInstance {
+            environment_id: "local".into(),
+            pid,
+            creation_time_100ns: Some(creation_time),
+        });
         let mut context = serde_json::json!({
             "thread_id": engine.thread_id,
             "frame_index": engine.frame_index,
             "target_control": !self.observation_only && !self.file_target && (!self.kdnet_wait_failed || status == 1),
         });
+        if let Some(sha256) = &self.history_file_sha256 {
+            context["history_file_sha256"] = serde_json::json!(sha256);
+        }
+        if process_instance.is_some() {
+            context["history_process_confirmed"] = serde_json::json!(true);
+        }
         if self.kdnet_target {
             context["kdnet_connection"] = serde_json::json!(match status {
                 3 => "disconnected",
@@ -389,7 +408,7 @@ impl WorkerState {
             target_process: if self.file_target || self.kdnet_target || pid == 0 {
                 None
             } else {
-                dbgatlas_service::process_identity::inspect(pid).ok()
+                process_instance.or_else(|| dbgatlas_service::process_identity::inspect(pid).ok())
             },
             target_state: if self.file_target {
                 TargetState::Offline
@@ -437,9 +456,7 @@ impl WorkerState {
             }
         }
         let opened = match target {
-            DebugTarget::File { path } => {
-                DbgEngSession::open_file_with_runtimes(path, &self.dbgeng_dirs)
-            }
+            DebugTarget::File { path } => self.open_file(&path),
             DebugTarget::Attach { pid, mode } => DbgEngSession::attach_mode_with_runtimes(
                 pid,
                 mode == dbgatlas_debug::AttachMode::Invasive,
@@ -508,6 +525,35 @@ impl WorkerState {
         }
     }
 
+    fn open_file(&mut self, path: &Path) -> Result<DbgEngSession, dbgatlas_dbgeng::DbgEngError> {
+        #[cfg(windows)]
+        if let Ok(file) = open_history_input(path) {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("run"))
+            {
+                if let Ok(input) = reopen_debug_input(&file) {
+                    if let Ok(session) = DbgEngSession::open_input_with_runtimes(
+                        path,
+                        Some(&input),
+                        &self.dbgeng_dirs,
+                    ) {
+                        self.history_file_sha256 = history_input_digest(file).ok();
+                        return Ok(session);
+                    }
+                }
+            }
+            if let Ok(session) = DbgEngSession::open_file_with_runtimes(path, &self.dbgeng_dirs) {
+                if session.matches_input_file(&file).unwrap_or(false) {
+                    self.history_file_sha256 = history_input_digest(file).ok();
+                }
+                return Ok(session);
+            }
+            // Restore the ordinary open if the read guard prevented access.
+        }
+        DbgEngSession::open_file_with_runtimes(path, &self.dbgeng_dirs)
+    }
+
     fn with_session<F>(&mut self, f: F) -> WorkerResponse
     where
         F: FnOnce(&DbgEngSession) -> Result<WorkerResponse, std::io::Error>,
@@ -535,6 +581,52 @@ impl WorkerState {
             }
         }
     }
+}
+
+// Keep the input stable while DbgEng opens it and the worker hashes it. A
+// sharing conflict leaves the usual debug open path available without evidence.
+#[cfg(windows)]
+fn open_history_input(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular debug input file"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn reopen_debug_input(file: &fs::File) -> std::io::Result<fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+
+    // Give the debugger a separate file position on the same kernel file.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+fn history_input_digest(mut file: fs::File) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn append_command_transcript(path: &Path, raw_path: &Path, command: &str) -> std::io::Result<u64> {

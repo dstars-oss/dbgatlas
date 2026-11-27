@@ -47,7 +47,7 @@ Real Codex app-server MCP calls cover discovery, short/long commands, output rea
 
 Execution get/read and retry keys retain only this service instance's runtime association. `execution.list` reads persisted facts and projects old unfinished records as unknown; this does not restore a debugger after restart. Historical executions and their updates are stored in the controller catalog.
 
-Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. Stable target matching and Linux remain planned.
+Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. `history.query(action=workspace, target_session_id=...)` pages executions from sessions opened with the same verified Windows dump, TTD trace or live process in the workspace. See the [target history contract](workspace-model.md#按目标查找历史). Linux remains planned.
 
 ## Validation evidence
 
@@ -73,3 +73,5 @@ Iteration 2 evidence and explicit untested paths are recorded in [iteration-2-va
 Windows user crash-dump snapshots omit the optional scope frame index so opening and observing the session do not trigger stack symbol lookup. [Installed regression evidence](management-m3-validation.md) includes same-file timings and a cold symbol-store check.
 
 [Iteration 6 local TCP validation](iteration-6-local-validation.md) records the three established loopback connections, independent cancel/interrupt during live debugging, and installed Dump, ETW and TTD smoke results.
+
+[Iteration 8 validation](iteration-8-validation.md) records matching a reopened dump, rejecting a replaced file, independent TTD positions, live-process matching, and reading archived output after a service restart.

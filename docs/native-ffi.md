@@ -48,6 +48,9 @@ typedef struct DA_DbgEngSessionHandle DA_DbgEngSessionHandle;
 - `da_dbgeng_session_has_enabled_breakpoints(handle, enabled, revision)`（ABI 0.10.0）：在引擎线程进入事件等待前查询启用的断点，并记录断点变更序号。
 - `da_dbgeng_control_kdnet_close_ready(handle, epoch, breakpoint_revision, ready)`（ABI 0.10.0）：在控制线程核对本轮运行和断点变更，只读取原生回调记录。
 - `da_dbgeng_session_open_file(path_utf8, out_handle)`
+- `da_dbgeng_session_open_input_handle(path_utf8, input_file, out_handle)`
+- `da_dbgeng_session_matches_input_file(handle, input_file, matches)`
+- `da_dbgeng_session_process_instance(handle, pid, creation_time)`
 - `da_dbgeng_session_attach_process(pid, out_handle)`
 - `da_dbgeng_session_execute(handle, command_utf8, out_text)`
 - `da_dbgeng_session_execute_to_file(handle, command_utf8, output_path_utf8, inline_byte_limit, out_artifact)`
@@ -56,7 +59,9 @@ typedef struct DA_DbgEngSessionHandle DA_DbgEngSessionHandle;
 - `da_dbgeng_session_read_virtual(handle, address, length, out_bytes)`
 - `da_dbgeng_session_close(handle)`
 
-当前实现按自动 resolver 给出的 Store WinDbg / SDK / System32 候选目录动态加载 `dbgeng.dll`，通过 `DebugCreate` 建立 session。Rust worker 会在 `LoadLibrary` 失败时尝试下一个候选；一旦某个 `dbgeng.dll` 成功加载，native adapter 不在同一进程内切换版本。`.dmp`、`.run` 等 DbgEng 支持的文件统一通过 `da_dbgeng_session_open_file` 进入，内部使用 `OpenDumpFile` 打开；attach 使用非侵入 attach，不在 close 时终止目标进程。raw command 通过 `IDebugControl::Execute` 执行，并用 output callbacks 捕获输出。安装态 worker 使用 `*_to_file` ABI 将完整文本直接流式写入 `.part` 文件，仅跨 FFI 返回 bounded preview、完整 UTF-8 字节数和截断状态；旧内存返回 ABI 仅为兼容保留。`add_symbols` 追加当前 session 的 symbol path，可选执行 `.reload`。`read_virtual` 用 `IDebugDataSpaces::ReadVirtual` 返回二进制 view。
+当前实现按自动 resolver 给出的 Store WinDbg、SDK 和 System32 候选目录加载 `dbgeng.dll`，通过 `DebugCreate` 建立 session。Rust worker 在 `LoadLibrary` 失败时尝试下一个候选，成功后在同一进程内使用该版本。默认的文件路径入口是 `da_dbgeng_session_open_file`。raw command 通过 `IDebugControl::Execute` 执行，并用 output callbacks 捕获输出。安装态 worker 使用 `*_to_file` ABI 将完整文本写入 `.part` 文件，跨 FFI 返回有限的预览、完整 UTF-8 字节数和截断状态。`add_symbols` 追加当前 session 的 symbol path，可选执行 `.reload`。`read_virtual` 用 `IDebugDataSpaces::ReadVirtual` 返回二进制 view。非侵入 attach 支持正常分离并保留目标进程。
+
+ABI 0.11.0 增加了三项身份核对接口。Dump 用 `GetDumpFileWide` 取引擎报告的文件句柄，再与 worker 的只读句柄核对文件 ID。TTD 回放可向 `OpenDumpFileWide` 显式传入文件句柄，适配器负责它持有的副本。在线用户态会话从引擎当前进程句柄读取 PID 和创建时间。worker 只在取得可核对的证据时登记身份。[Dump 句柄](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dbgeng/nf-dbgeng-idebugclient5-getdumpfilewide) · [按句柄打开](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dbgeng/nf-dbgeng-idebugclient4-opendumpfilewide) · [当前进程句柄](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dbgeng/nf-dbgeng-idebugsystemobjects-getcurrentprocesshandle)
 
 `DA_DbgEngTextView` 也用于 read memory 的 byte view；Rust safe wrapper 按 `data/len` 复制为 `Vec<u8>` 后调用 `da_dbgeng_release_view(owner)`。
 

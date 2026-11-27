@@ -1,6 +1,6 @@
 //! Node work delivery and durable result acknowledgement, keyed by execution ID.
 use super::*;
-use crate::dump_protocol::{Delivery, Observation, Outcome, Poll, Request};
+use crate::dump_protocol::{Action, Delivery, Observation, Outcome, Poll, Request};
 use std::{collections::VecDeque, sync::mpsc};
 use uuid::Uuid;
 
@@ -137,7 +137,11 @@ impl Exchange {
                 // Publish the receipt durably before acknowledging it or releasing the waiter.
                 // A lost reply or a failed disk write is retried without executing again.
                 let job = &mut node.pending[index];
-                match super::dump_receipt::archive(&job.workspace, &receipt) {
+                let open = matches!(
+                    job.request.action,
+                    Action::Open { .. } | Action::NativeOpen { .. }
+                );
+                match super::dump_receipt::archive(&job.workspace, &receipt, open) {
                     Ok(()) => {
                         let job = node.pending.remove(index).unwrap();
                         let _ = job.result.send(receipt.outcome);

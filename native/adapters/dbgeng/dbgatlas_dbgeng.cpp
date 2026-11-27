@@ -275,7 +275,32 @@ private:
 
 #include "interaction.h"
 
+struct DebugInputHandle {
+    using CompareHandles = BOOL (WINAPI*)(HANDLE, HANDLE);
+    CompareHandles compare = nullptr;
+    HANDLE reference = nullptr;
+    HANDLE engine = nullptr;
+
+    bool open(HANDLE source) {
+        const auto kernel = GetModuleHandleW(L"kernelbase.dll");
+        if (!kernel) return false;
+        compare = reinterpret_cast<CompareHandles>(GetProcAddress(kernel, "CompareObjectHandles"));
+        if (!compare) return false;
+        const auto self = GetCurrentProcess();
+        return DuplicateHandle(self, source, self, &reference, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+            DuplicateHandle(self, reference, self, &engine, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
+
+    ~DebugInputHandle() {
+        // DbgEng can release its handle during teardown. The reference
+        // guards against closing a recycled handle value.
+        if (engine && reference && compare(engine, reference)) CloseHandle(engine);
+        if (reference) CloseHandle(reference);
+    }
+};
+
 struct DbgEngSession final {
+    DebugInputHandle input_file;
     ComPtr<IDebugClient> client;
     ComPtr<IDebugControl> control;
     ComPtr<IDebugSymbols> symbols;
@@ -608,18 +633,21 @@ int32_t wait_for_process_initial_event(DbgEngSession& session) {
     return fail_hr("IDebugControl::WaitForEvent(initial process event)", hr);
 }
 
-int32_t open_debug_file(DbgEngSession& session, const char* path_utf8) {
+int32_t open_debug_file(DbgEngSession& session, const char* path_utf8, uint64_t input_file) {
     const std::wstring path_wide = utf8_to_wide(path_utf8);
     ComPtr<IDebugClient4> client4;
     HRESULT hr = session.client->QueryInterface(__uuidof(IDebugClient4), reinterpret_cast<void**>(client4.put()));
     if (SUCCEEDED(hr) && client4) {
-        hr = client4->OpenDumpFileWide(path_wide.c_str(), 0);
+        hr = client4->OpenDumpFileWide(path_wide.c_str(), input_file);
         if (FAILED(hr)) {
             return fail_hr("IDebugClient4::OpenDumpFileWide(open file)", hr);
         }
         return DA_DBGENG_OK;
     }
 
+    if (input_file) {
+        return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "DbgEng runtime cannot open input by handle");
+    }
     hr = session.client->OpenDumpFile(path_utf8);
     if (FAILED(hr)) {
         return fail_hr("IDebugClient::OpenDumpFile(open file)", hr);
@@ -777,7 +805,7 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_abi_version(DA_DbgEngVersion* out) {
         out->struct_size = sizeof(DA_DbgEngVersion);
         out->flags = 0;
         out->abi_major = 0;
-        out->abi_minor = 10;
+        out->abi_minor = 11;
         out->abi_patch = 0;
         g_last_error.clear();
         return DA_DBGENG_OK;
@@ -927,6 +955,11 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_last_error(
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_file(
     const char* path_utf8,
     DA_DbgEngSessionHandle** out_handle) {
+    return da_dbgeng_session_open_input_handle(path_utf8, 0, out_handle);
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_input_handle(
+    const char* path_utf8, uint64_t input_file, DA_DbgEngSessionHandle** out_handle) {
     return guard([&]() -> int32_t {
         if (out_handle == nullptr) {
             return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "out session handle pointer is null");
@@ -946,7 +979,10 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_file(
         if (status != DA_DBGENG_OK) {
             return status;
         }
-        status = open_debug_file(*session, path_utf8);
+        if (input_file && !session->input_file.open(reinterpret_cast<HANDLE>(input_file))) {
+            return fail_hr("retain debugger input handle", HRESULT_FROM_WIN32(GetLastError()));
+        }
+        status = open_debug_file(*session, path_utf8, reinterpret_cast<ULONG64>(session->input_file.engine));
         if (status != DA_DBGENG_OK) {
             return status;
         }
@@ -958,6 +994,67 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_file(
         g_last_error.clear();
         return DA_DBGENG_OK;
 #endif
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_matches_input_file(
+    DA_DbgEngSessionHandle* handle, uint64_t input_file, uint32_t* matches) {
+    return guard([&]() -> int32_t {
+        if (!handle || !input_file || !matches) {
+            return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "invalid input file identity arguments");
+        }
+        *matches = 0;
+#ifdef _WIN32
+        auto& session = *session_from_handle(handle);
+        ComPtr<IDebugClient5> client;
+        ULONG count = 0, type = 0;
+        ULONG64 engine_file = 0;
+        if (FAILED(session.client->QueryInterface(__uuidof(IDebugClient5), reinterpret_cast<void**>(client.put()))) ||
+            FAILED(client->GetNumberDumpFiles(&count)) || count != 1 ||
+            FAILED(client->GetDumpFileWide(0, nullptr, 0, nullptr, &engine_file, &type))) {
+            return DA_DBGENG_OK;
+        }
+        FILE_ID_INFO input{}, opened{};
+        if (::GetFileInformationByHandleEx(reinterpret_cast<HANDLE>(input_file), FileIdInfo, &input, sizeof(input)) &&
+            ::GetFileInformationByHandleEx(reinterpret_cast<HANDLE>(engine_file), FileIdInfo, &opened, sizeof(opened))) {
+            *matches = input.VolumeSerialNumber == opened.VolumeSerialNumber &&
+                std::memcmp(input.FileId.Identifier, opened.FileId.Identifier, sizeof(input.FileId.Identifier)) == 0;
+        }
+#endif
+        return DA_DBGENG_OK;
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_process_instance(
+    DA_DbgEngSessionHandle* handle, uint32_t* pid, uint64_t* creation_time) {
+    return guard([&]() -> int32_t {
+        if (!handle || !pid || !creation_time) {
+            return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "invalid process identity arguments");
+        }
+        *pid = 0;
+        *creation_time = 0;
+#ifdef _WIN32
+        auto& session = *session_from_handle(handle);
+        ComPtr<IDebugSystemObjects> systems;
+        ULONG debug_class = 0, qualifier = 0;
+        ULONG64 process_value = 0;
+        if (FAILED(session.control->GetDebuggeeType(&debug_class, &qualifier)) ||
+            debug_class != DEBUG_CLASS_USER_WINDOWS ||
+            (qualifier != DEBUG_USER_WINDOWS_PROCESS && qualifier != DEBUG_USER_WINDOWS_PROCESS_SERVER) ||
+            FAILED(session.client->QueryInterface(__uuidof(IDebugSystemObjects), reinterpret_cast<void**>(systems.put()))) ||
+            FAILED(systems->GetCurrentProcessHandle(&process_value)) || process_value == 0) {
+            return DA_DBGENG_OK;
+        }
+        const auto process = reinterpret_cast<HANDLE>(process_value);
+        ULONG expected_pid = 0;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (SUCCEEDED(systems->GetCurrentProcessSystemId(&expected_pid)) && expected_pid != 0 &&
+            ::GetProcessId(process) == expected_pid && ::GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            *pid = expected_pid;
+            *creation_time = (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        }
+#endif
+        return DA_DBGENG_OK;
     });
 }
 

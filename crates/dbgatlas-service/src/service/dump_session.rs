@@ -165,6 +165,14 @@ pub(super) fn apply_observation(session: &mut Session, mut observation: Observat
         session.target.created_by_session = false;
     }
     session.target.process = observation.target_process;
+    if session.lifecycle == SessionLifecycle::Opening
+        && observation.lifecycle == SessionLifecycle::Active
+    {
+        session.target.confirm_history_identity(
+            observation.file_sha256.as_deref(),
+            observation.process_confirmed,
+        );
+    }
     session.lifecycle = observation.lifecycle;
     session.connection = if session.lifecycle.is_terminal() {
         ConnectionState::Disconnected
@@ -248,6 +256,7 @@ impl ServiceHost {
                 Outcome::Opened {
                     worker_id,
                     mut process,
+                    file_sha256,
                 },
             ) => {
                 process.environment_id = session.backend_environment.id.clone();
@@ -262,6 +271,9 @@ impl ServiceHost {
                 session.lifecycle = SessionLifecycle::Active;
                 session.connection = ConnectionState::Connected;
                 session.capabilities = vec![dump_protocol::CAPABILITY.into(), "close".into()];
+                session
+                    .target
+                    .confirm_history_identity(file_sha256.as_deref(), false);
                 (OperationStatus::Success, "dump opened on node".into())
             }
             (Action::Inspect { view }, Outcome::Output { text, sha256 }) => {

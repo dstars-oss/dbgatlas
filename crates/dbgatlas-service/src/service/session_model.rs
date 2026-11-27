@@ -77,6 +77,7 @@ impl ServiceHost {
                 location,
                 created_by_session: target_kind == "launch",
                 open_request: target,
+                history_identity: None,
             },
             target_state: StateObservation {
                 state: if file {
@@ -314,7 +315,16 @@ impl ServiceHost {
             vec!["status".into(), "stop".into(), "force_close".into()]
         };
         if let Some(snapshot) = self.supervisor.snapshot(worker) {
+            let file_sha256 = snapshot.context["history_file_sha256"]
+                .as_str()
+                .map(str::to_owned);
+            let process_confirmed = snapshot.context["history_process_confirmed"] == true;
             apply_snapshot(session, snapshot);
+            if session.kind == SessionKind::Debug {
+                session
+                    .target
+                    .confirm_history_identity(file_sha256.as_deref(), process_confirmed);
+            }
         }
         self.persist_session(session)
     }
@@ -618,6 +628,10 @@ pub(super) fn apply_snapshot(
 ) {
     if session.lifecycle.is_terminal() {
         return;
+    }
+    if let Some(context) = snapshot.context.as_object_mut() {
+        context.remove("history_file_sha256");
+        context.remove("history_process_confirmed");
     }
     if let Some(process) = &mut snapshot.target_process {
         process.environment_id = session.backend_environment.id.clone();

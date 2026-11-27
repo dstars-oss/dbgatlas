@@ -30,7 +30,11 @@ pub(super) fn publish(
     Ok(path)
 }
 
-pub(super) fn archive(workspace: &Workspace, receipt: &Receipt) -> Result<(), ServiceError> {
+pub(super) fn archive(
+    workspace: &Workspace,
+    receipt: &Receipt,
+    open: bool,
+) -> Result<(), ServiceError> {
     let id = artifact_id(&receipt.execution_id)?;
     let bytes = serde_json::to_vec(receipt)?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -45,7 +49,7 @@ pub(super) fn archive(workspace: &Workspace, receipt: &Receipt) -> Result<(), Se
         &format!("node-receipts/{}.json", receipt.execution_id.id),
     );
     publish(workspace, &relative, &bytes, false)?;
-    workspace.register_artifact(&ArtifactMetadata {
+    let artifact = ArtifactMetadata {
         artifact_id: id,
         kind: "node.dump_receipt".into(),
         relative_path: relative,
@@ -55,8 +59,56 @@ pub(super) fn archive(workspace: &Workspace, receipt: &Receipt) -> Result<(), Se
         operation_id: Some(receipt.execution_id.clone()),
         byte_len: Some(bytes.len() as u64),
         description: Some(digest),
-    })?;
+    };
+    let identity = if open {
+        opening_identity(workspace, receipt)?
+    } else {
+        None
+    };
+    if let Some(identity) = identity {
+        workspace.register_open_receipt(&artifact, &receipt.session_id, &identity)?;
+    } else {
+        workspace.register_artifact(&artifact)?;
+    }
     Ok(())
+}
+
+fn opening_identity(
+    workspace: &Workspace,
+    receipt: &Receipt,
+) -> Result<Option<String>, ServiceError> {
+    let (file_sha256, process) = match &receipt.outcome {
+        Outcome::Opened { file_sha256, .. } => (file_sha256.as_deref(), None),
+        Outcome::Native { result } if result.status == OperationStatus::Success => {
+            let Some(observation) = result.observation.as_ref().filter(|observation| {
+                observation.session_id == receipt.session_id
+                    && observation.lifecycle == dbgatlas_model::SessionLifecycle::Active
+            }) else {
+                return Ok(None);
+            };
+            let process = observation
+                .target_process
+                .as_ref()
+                .filter(|_| observation.process_confirmed);
+            (observation.file_sha256.as_deref(), process)
+        }
+        _ => return Ok(None),
+    };
+    if file_sha256.is_none() && process.is_none() {
+        return Ok(None);
+    }
+    let mut session = workspace
+        .get_session(&receipt.session_id)?
+        .ok_or_else(|| ServiceError::SessionNotFound(receipt.session_id.to_string()))?;
+    let mut process = process.cloned();
+    if let Some(process) = &mut process {
+        process.environment_id = session.backend_environment.id.clone();
+    }
+    session.target.process = process;
+    session
+        .target
+        .confirm_history_identity(file_sha256, session.target.process.is_some());
+    Ok(session.target.history_identity)
 }
 
 pub(super) struct Archived {
@@ -177,6 +229,50 @@ impl Archived {
 mod tests {
     use super::*;
     #[test]
+    fn verified_open_receipt_commits_identity_before_the_execution_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ServiceHost::with_mock_workers();
+        let sid = next_session_ref();
+        let id = next_operation_ref();
+        let workspace = host.ensure_project_workspace(dir.path()).unwrap();
+        host.open_session_record(
+            &sid,
+            &workspace,
+            dbgatlas_model::SessionKind::Debug,
+            json!({"kind":"file","path":"fixture.dmp"}),
+            &id,
+            "debug.session.create",
+            json!({}),
+        )
+        .unwrap();
+        let opening = workspace.get_session(&sid).unwrap().unwrap();
+        let receipt = Receipt {
+            execution_id: id.clone(),
+            session_id: sid.clone(),
+            outcome: Outcome::Opened {
+                worker_id: Id::new("worker-test").unwrap(),
+                process: dbgatlas_model::ProcessInstance {
+                    environment_id: "node".into(),
+                    pid: 42,
+                    creation_time_100ns: Some(123),
+                },
+                file_sha256: Some("7".repeat(64)),
+            },
+        };
+        archive(&workspace, &receipt, true).unwrap();
+        workspace.save_session(&opening).unwrap();
+        assert_eq!(
+            workspace.session_history_identity(sid.id.as_str()).unwrap(),
+            Some(format!("file:sha256:{}", "7".repeat(64)))
+        );
+        assert_eq!(
+            Archived::find(&host.history, &id).unwrap().value()["status"],
+            "success"
+        );
+        archive(&workspace, &receipt, true).unwrap();
+    }
+
+    #[test]
     fn dump_receipt_recovers_before_final_execution_record_and_preserves_existing_links() {
         let dir = tempfile::tempdir().unwrap();
         let db_file = dir.path().join("history.sqlite3");
@@ -217,7 +313,7 @@ mod tests {
         let original = dir.path().join("unrelated.txt");
         fs::write(&original, "unchanged").unwrap();
         fs::hard_link(&original, folder.join(format!("{}.json.part", id.id))).unwrap();
-        archive(&workspace, &receipt).unwrap();
+        archive(&workspace, &receipt, false).unwrap();
         assert_eq!(fs::read_to_string(original).unwrap(), "unchanged");
         drop(workspace);
         drop(history);

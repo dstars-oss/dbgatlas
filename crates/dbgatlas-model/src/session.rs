@@ -113,6 +113,12 @@ impl ProcessInstance {
             && self.creation_time_100ns.is_some()
             && self.creation_time_100ns == other.creation_time_100ns
     }
+
+    pub fn history_identity(&self) -> Option<String> {
+        self.creation_time_100ns
+            .filter(|time| *time != 0 && self.pid != 0)
+            .map(|time| format!("process:{}:{}:{time}", self.environment_id, self.pid))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +147,33 @@ pub struct TargetBinding {
     pub location: Option<EnvironmentPath>,
     pub open_request: Value,
     pub created_by_session: bool,
+    /// Identity of the target confirmed when opening this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_identity: Option<String>,
+}
+
+impl TargetBinding {
+    pub fn confirm_history_identity(&mut self, file_sha256: Option<&str>, process_confirmed: bool) {
+        if self.history_identity.is_some() {
+            return;
+        }
+        self.history_identity = match self.kind.as_str() {
+            "file" => file_sha256
+                .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|sha| format!("file:sha256:{}", sha.to_ascii_lowercase())),
+            "process" if process_confirmed => self
+                .process
+                .as_ref()
+                .and_then(ProcessInstance::history_identity),
+            _ => None,
+        };
+    }
+
+    pub fn history_file_sha256(&self) -> Option<&str> {
+        self.history_identity
+            .as_deref()?
+            .strip_prefix("file:sha256:")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

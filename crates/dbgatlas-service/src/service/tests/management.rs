@@ -12,6 +12,104 @@ fn rpc(host: &ServiceHost, method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn target_history_matches_confirmed_openings_and_reads_original_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let other_project = temp.path().join("other");
+    let host = ServiceHost::with_mock_workers();
+    let open = |root: &Path, path: &str, digest: Option<&str>, command: &str| {
+        let response = rpc(
+            &host,
+            "session.open",
+            json!({"project_root":root,"target":{"kind":"file","path":path},"wait_ms":30000}),
+        );
+        let sid: SessionRef = serde_json::from_value(response["session_id"].clone()).unwrap();
+        let workspace = test_history()
+            .open_workspace(root.join(INTERNAL_WORKSPACE_DIR))
+            .unwrap();
+        let mut session = workspace.get_session(&sid).unwrap().unwrap();
+        session.target.confirm_history_identity(digest, false);
+        workspace.save_session(&session).unwrap();
+        let execution = rpc(
+            &host,
+            "session.exec",
+            json!({"session_id":sid,"command":command,"wait_ms":30000}),
+        );
+        rpc(
+            &host,
+            "session.close",
+            json!({"session_id":sid,"wait_ms":30000}),
+        );
+        (sid, execution["execution"]["raw_output_ref"].clone())
+    };
+    let same = "a".repeat(64);
+    let different = "b".repeat(64);
+    let (first, original_output) = open(&project, "same.dmp", Some(&same), ".echo original");
+    let (reopened, _) = open(&project, "copy.dmp", Some(&same), ".echo reopened");
+    let (replaced, _) = open(&project, "same.dmp", Some(&different), ".echo replaced");
+    let (legacy, _) = open(&project, "same.dmp", None, ".echo legacy");
+    let (outside, _) = open(&other_project, "same.dmp", Some(&same), ".echo outside");
+    drop(host);
+
+    let restarted = ServiceHost::with_mock_workers();
+    let query = |sid: &SessionRef, root: &Path| {
+        json!({
+            "action":"workspace","project_root":root,"target_session_id":sid.id,
+            "search":".echo","limit":1
+        })
+    };
+    let matched = rpc(&restarted, "history.query", query(&reopened, &project));
+    let sessions = matched["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session["session_id"] == json!(first))
+    );
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session["session_id"] == json!(reopened))
+    );
+    assert_eq!(matched["filtered_count"], 2);
+    assert_eq!(matched["has_more"], true);
+    assert_eq!(
+        matched["target_history_identity"],
+        format!("file:sha256:{same}")
+    );
+    let mut page_two = query(&reopened, &project);
+    page_two["offset"] = json!(1);
+    let page_two = rpc(&restarted, "history.query", page_two);
+    assert_eq!(page_two["has_more"], false);
+    assert_ne!(
+        page_two["operations"][0]["operation_id"],
+        matched["operations"][0]["operation_id"]
+    );
+    assert_eq!(
+        rpc(&restarted, "history.query", query(&replaced, &project))["filtered_count"],
+        1
+    );
+    assert!(
+        restarted
+            .management_query(&query(&legacy, &project))
+            .is_err()
+    );
+    assert!(
+        restarted
+            .management_query(&query(&outside, &project))
+            .is_err()
+    );
+    let output = rpc(
+        &restarted,
+        "history.query",
+        json!({
+            "action":"output","project_root":project,"artifact_id":original_output
+        }),
+    );
+    assert!(output["text"].as_str().unwrap().contains("original"));
+}
+
+#[test]
 fn management_history_survives_host_restart_without_reviving_sessions() {
     let temp = tempfile::tempdir().unwrap();
     let host = ServiceHost::with_mock_workers();

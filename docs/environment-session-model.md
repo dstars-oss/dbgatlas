@@ -21,7 +21,7 @@ Session 和 Operation 是两个核心业务资源。环境、目标、后端、�
 | 基本信息 | session_id、debug/recording 类型、workspace、时间、service_instance |
 | 环境 | control_environment、worker.environment、在线 target.environment |
 | worker | worker_id、process、backend、execution_identity、ownership |
-| 目标 | revision、kind、open_request、process、location、created_by_session |
+| 目标 | revision、kind、open_request、process、location、created_by_session、history_identity |
 | 现场 | context；后端可提供的线程、栈帧或录制状态，未知值为空 |
 | 控制 | capabilities、正常/异常处置 policy |
 | 诊断 | lifecycle、connection、target_state、cleanup、error、warnings |
@@ -34,7 +34,8 @@ Session 和 Operation 是两个核心业务资源。环境、目标、后端、�
 
 - launch 保存程序及参数，成功后填入实际进程实例；发出 launch 请求不等于已确认目标身份。
 - attach 由执行侧核对进程实例，不获得目标所有权。
-- open_file 保存环境内文件位置，不因路径相同而声称内容相同；稳定内容身份后置。
+- open_file 保存环境内文件位置。文件身份由执行端核对调试器实际打开的输入后登记，摘要使用 SHA-256。
+- 在线进程的历史身份来自 DbgEng 持有的进程句柄，包含目标环境、PID 和创建时间。没有可靠句柄时保留已有观测与会话历史。
 - TTD monitor 的程序和命令行筛选条件保留为 selector，不伪装成已绑定的具体进程。
 - 后端观察到绑定变化时递增 revision；旧操作的上下文快照不随之变化。本轮不增加主动切换目标接口。
 

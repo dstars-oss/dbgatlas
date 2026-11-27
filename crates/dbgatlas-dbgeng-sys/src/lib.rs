@@ -168,6 +168,21 @@ unsafe extern "C" {
         path_utf8: *const c_char,
         out_handle: *mut *mut DA_DbgEngSessionHandle,
     ) -> i32;
+    pub fn da_dbgeng_session_open_input_handle(
+        path_utf8: *const c_char,
+        input_file: u64,
+        out_handle: *mut *mut DA_DbgEngSessionHandle,
+    ) -> i32;
+    pub fn da_dbgeng_session_matches_input_file(
+        handle: *mut DA_DbgEngSessionHandle,
+        input_file: u64,
+        matches: *mut u32,
+    ) -> i32;
+    pub fn da_dbgeng_session_process_instance(
+        handle: *mut DA_DbgEngSessionHandle,
+        pid: *mut u32,
+        creation_time: *mut u64,
+    ) -> i32;
     pub fn da_dbgeng_session_attach_process_mode(
         pid: u32,
         invasive: u32,

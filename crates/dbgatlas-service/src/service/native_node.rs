@@ -214,7 +214,14 @@ impl NativeNode {
                 context[field] = value.clone();
             }
         }
+        let process_confirmed = session.target.process.as_ref().is_some_and(|process| {
+            process
+                .history_identity()
+                .is_some_and(|identity| session.target.history_identity.as_ref() == Some(&identity))
+        });
         Some(Observation {
+            file_sha256: session.target.history_file_sha256().map(str::to_owned),
+            process_confirmed,
             session_id: session.session_id,
             lifecycle: session.lifecycle,
             worker: session.worker,

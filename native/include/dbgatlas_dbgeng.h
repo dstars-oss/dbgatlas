@@ -133,6 +133,15 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_last_error(
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_file(
     const char* path_utf8,
     DA_DbgEngSessionHandle** out_handle);
+/* input_file is borrowed. The adapter keeps its own debugger handle. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_input_handle(
+    const char* path_utf8, uint64_t input_file, DA_DbgEngSessionHandle** out_handle);
+/* input_file is a borrowed Windows file handle in the current process. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_matches_input_file(
+    DA_DbgEngSessionHandle* handle, uint64_t input_file, uint32_t* matches);
+/* A zero PID and timestamp mean the engine has no verifiable local process handle. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_process_instance(
+    DA_DbgEngSessionHandle* handle, uint32_t* pid, uint64_t* creation_time);
 /* invasive: 0 preserves non-invasive/no-suspend behavior; 1 takes debug control. */
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_attach_process_mode(
     uint32_t pid, uint32_t invasive, DA_DbgEngSessionHandle** out_handle);

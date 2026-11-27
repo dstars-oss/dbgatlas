@@ -213,7 +213,23 @@ impl ServiceHost {
                 "end_ms must be later than start_ms".into(),
             ));
         }
-        let persisted = workspace.sessions()?;
+        let history_identity = filter
+            .target_session_id
+            .as_ref()
+            .map(|sid| {
+                workspace
+                    .session_history_identity(sid.as_str())?
+                    .ok_or_else(|| {
+                        ServiceError::Rpc(format!(
+                            "no confirmed target identity for session {sid} in this workspace"
+                        ))
+                    })
+            })
+            .transpose()?;
+        let persisted = match &history_identity {
+            Some(identity) => workspace.sessions_for_history_identity(identity)?,
+            None => workspace.sessions()?,
+        };
         let (sessions, overrides) = {
             let state = self.lock_state()?;
             let mut sessions = Vec::with_capacity(persisted.len());
@@ -245,7 +261,14 @@ impl ServiceHost {
             }
             (sessions, Value::Object(overrides))
         };
-        let mut response = serde_json::to_value(workspace.operation_page(&filter, &overrides)?)?;
+        let mut response = serde_json::to_value(workspace.operation_page(
+            &filter,
+            &overrides,
+            history_identity.as_deref(),
+        )?)?;
+        if let Some(identity) = history_identity {
+            response["target_history_identity"] = json!(identity);
+        }
         response["workspace"] = json!(workspace.info());
         response["sessions"] = json!(sessions);
         response["warnings"] = if workspace.root().is_dir() {

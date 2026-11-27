@@ -474,7 +474,11 @@ impl Workspace {
                 (old.lifecycle.is_terminal() && !session.lifecycle.is_terminal())
             ) { return Ok(false); }
             self.insert_artifacts(&tx, items)?;
-            let data = serde_json::to_string(session)?;
+            let mut data = serde_json::to_value(session)?;
+            if let Some(identity) = previous.as_ref().and_then(|old| old.target.history_identity.as_ref()) {
+                data["target"]["history_identity"] = serde_json::json!(identity);
+            }
+            let data = serde_json::to_string(&data)?;
             let observed=session.updated_at.unix_millis;
             tx.execute(
                 "INSERT INTO sessions(workspace_id,id,updated,record) VALUES(?1,?2,?3,?4)
@@ -508,6 +512,43 @@ impl Workspace {
                 db,
                 "SELECT record FROM sessions WHERE workspace_id=?1 ORDER BY updated DESC,id",
                 [self.wid()],
+            )
+        })
+    }
+
+    pub fn session_history_identity(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, WorkspaceError> {
+        self.history.db(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(record,'$.target.history_identity') FROM sessions WHERE workspace_id=?1 AND id=?2",
+                params![self.wid(), session_id],
+                |row| row.get(0),
+            ).optional()?.flatten())
+        })
+    }
+
+    pub fn get_session(&self, session_id: &SessionRef) -> Result<Option<Session>, WorkspaceError> {
+        self.history.db(|db| {
+            record(
+                db,
+                "SELECT record FROM sessions WHERE workspace_id=?1 AND id=?2",
+                params![self.wid(), session_id.id.as_str()],
+            )
+        })
+    }
+
+    pub fn sessions_for_history_identity(
+        &self,
+        identity: &str,
+    ) -> Result<Vec<Session>, WorkspaceError> {
+        self.history.db(|db| {
+            records(
+                db,
+                "SELECT record FROM sessions WHERE workspace_id=?1
+               AND json_extract(record,'$.target.history_identity')=?2 ORDER BY updated DESC,id",
+                params![self.wid(), identity],
             )
         })
     }
@@ -628,6 +669,34 @@ impl Workspace {
         })
     }
 
+    /// Publish the verified opening identity and its remote receipt together.
+    pub fn register_open_receipt(
+        &self,
+        item: &ArtifactMetadata,
+        session_id: &SessionRef,
+        identity: &str,
+    ) -> Result<(), WorkspaceError> {
+        self.validate_artifact_paths(std::slice::from_ref(item))?;
+        self.history.db(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = tx.execute(
+                "UPDATE sessions SET record=json_set(record,'$.target.history_identity',?3)
+                 WHERE workspace_id=?1 AND id=?2 AND (
+                   json_extract(record,'$.target.history_identity') IS NULL OR
+                   json_extract(record,'$.target.history_identity')=?3)",
+                params![self.wid(), session_id.id.as_str(), identity],
+            )?;
+            if updated != 1 {
+                return Err(WorkspaceError::History(
+                    "opening identity does not match the recorded session".into(),
+                ));
+            }
+            self.insert_artifacts(&tx, std::slice::from_ref(item))?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     fn validate_artifact_paths(&self, items: &[ArtifactMetadata]) -> Result<(), WorkspaceError> {
         for item in items {
             self.resolve_artifact_relative_path(&item.relative_path)?;
@@ -724,6 +793,7 @@ impl Workspace {
 pub struct HistoryFilter {
     #[serde(default)]
     pub session_id: String,
+    pub target_session_id: Option<Id>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -751,6 +821,7 @@ impl Workspace {
         &self,
         filter: &HistoryFilter,
         overrides: &serde_json::Value,
+        history_identity: Option<&str>,
     ) -> Result<OperationPage, WorkspaceError> {
         self.history.db(|db| {
             let tx=db.transaction()?;
@@ -758,9 +829,19 @@ impl Workspace {
             if !filter.session_id.is_empty(){scope.push_str(" AND e.session_id=?3");}
             if filter.start_ms.is_some(){scope.push_str(" AND e.created>=?6");}
             if filter.end_ms.is_some(){scope.push_str(" AND e.created<?7");}
+            let limit = filter.limit.unwrap_or(40).clamp(1,100);
+            let serialized_overrides = serde_json::to_string(overrides)?;
+            let workspace_id = self.wid();
+            let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&workspace_id, &serialized_overrides,
+                &filter.session_id, &filter.status, &filter.search, &filter.start_ms, &filter.end_ms,
+                &limit, &filter.offset];
+            if history_identity.is_some() {
+                scope.push_str(" AND e.session_id IN (SELECT id FROM sessions WHERE workspace_id=?1
+                    AND json_extract(record,'$.target.history_identity')=?10)");
+                bindings.push(&history_identity);
+            }
             let sql=include_str!("operation_page.sql").replace("/*scope*/",&scope);
-            let (count,rows):(usize,String)=tx.query_row(&sql,params![self.wid(),serde_json::to_string(overrides)?,filter.session_id,
-                filter.status,filter.search,filter.start_ms,filter.end_ms,filter.limit.unwrap_or(40).clamp(1,100),filter.offset],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (count,rows):(usize,String)=tx.query_row(&sql,bindings.as_slice(),|r|Ok((r.get(0)?,r.get(1)?)))?;
 
             let operations:Vec<OperationRecord>=serde_json::from_str(&rows)?;
             let ids:Vec<_>=operations.iter().flat_map(|op|op.artifacts.iter().chain(op.raw_output.iter())).map(|a|a.id.as_str()).collect();

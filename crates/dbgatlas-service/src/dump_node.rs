@@ -129,9 +129,18 @@ impl DumpNode {
                     }
                 };
                 let worker_id = worker.worker_id.clone();
+                let file_sha256 = self.supervisor.snapshot(&worker).and_then(|snapshot| {
+                    snapshot.context["history_file_sha256"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
                 self.sessions
                     .insert(key.into(), Session { worker, scratch });
-                Ok(Outcome::Opened { worker_id, process })
+                Ok(Outcome::Opened {
+                    worker_id,
+                    process,
+                    file_sha256,
+                })
             }
             Action::Inspect { view } => {
                 let session = self.sessions.get(key).ok_or("dump session is not open")?;

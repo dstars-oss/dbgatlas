@@ -90,10 +90,10 @@ fn registered_method_descriptors() -> Vec<Value> {
         ),
         mcp_tool(
             "history.query",
-            "Browse the central catalog: overview lists projects; workspace pages executions; history reads changes; provenance finds file producers and consumers; output reads registered files.",
+            "Browse the central catalog. Use action=workspace with target_session_id to find executions from sessions opened with the same confirmed target. Use action=output with a raw_output reference to read original output.",
             json!({"type":"object","properties":{
                 "action":{"enum":["overview","workspace","history","provenance","output","facts"]},"project_root":{"type":"string"},"workspace_root":{"type":"string"},
-                "execution_id":{"type":"string"},"session_id":{"type":"string"},"artifact_id":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+                "execution_id":{"type":"string"},"session_id":{"type":"string"},"target_session_id":{"type":"string","description":"For action=workspace, the current or historical session ID whose initial target selects matching sessions in this workspace."},"artifact_id":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
                 "status":{"type":"string"},"search":{"type":"string"},"start_ms":{"type":"integer"},"end_ms":{"type":"integer"},"after":{"type":"integer"},"offset":{"type":"integer"},"limit":{"type":"integer"}
             }}),
         ),
