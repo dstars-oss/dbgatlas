@@ -35,7 +35,8 @@ async function refresh() {
         env.environment_id,
         env.peer,
         "v" + env.version,
-        env.capabilities.includes("dump.diagnostics.v1") ? "支持 Dump 诊断" : "仅心跳",
+        env.capabilities.includes("debug.user_mode.v1") ? "支持用户态调试"
+          : env.capabilities.includes("dump.diagnostics.v1") ? "支持 Dump 诊断" : "仅心跳",
         "最近心跳 " + new Date(env.last_seen_ms).toLocaleString(),
       ].join(" · ");
       const revoke = document.createElement("button");

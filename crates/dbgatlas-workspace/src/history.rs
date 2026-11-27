@@ -130,6 +130,21 @@ impl HistoryStore {
         }
     }
 
+    pub fn remote_execution(
+        &self,
+        id: &OperationRef,
+    ) -> Result<Option<OperationRecord>, WorkspaceError> {
+        self.db(|db| {
+            record(
+                db,
+                "SELECT e.record FROM executions e JOIN sessions s
+             ON s.workspace_id=e.workspace_id AND s.id=e.session_id
+             WHERE e.id=?1 AND json_extract(s.record,'$.context.node_instance') IS NOT NULL",
+                [id.id.as_str()],
+            )
+        })
+    }
+
     pub fn local() -> Self {
         let path = std::env::var_os("DBGATLAS_HISTORY_DB")
             .map(PathBuf::from)

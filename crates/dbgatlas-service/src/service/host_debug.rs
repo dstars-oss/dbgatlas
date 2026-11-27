@@ -41,7 +41,8 @@ impl ServiceHost {
             params.worker_identity.worker_create_identity(),
             params.worker_identity,
         );
-        if !matches!(request.target, DebugTarget::Launch { .. })
+        if self.node_scratch.is_none()
+            && !matches!(request.target, DebugTarget::Launch { .. })
             && start.worker.is_none()
             && !start.failures.iter().any(|f| f.contains("cleanup"))
             && should_auto_retry_active_interactive_user(
@@ -353,18 +354,39 @@ impl ServiceHost {
             let interrupted_epoch = session
                 .kdnet_interrupt_epoch
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let snapshot = self.supervisor.snapshot(&session.worker).filter(|obs| {
-                obs.target_state == dbgatlas_model::TargetState::Running
+            let observed_run = self.supervisor.snapshot(&session.worker).and_then(|obs| {
+                let epoch = obs.context["engine"]["epoch"].as_u64()?;
+                (obs.target_state == dbgatlas_model::TargetState::Running
+                    && obs.context["kdnet_connection"] == "connected"
+                    && obs.context["kdnet_target_observation"]["state"] == "running"
                     && obs.context["engine"]["state"] == "waiting_for_event"
-                    && obs.context["engine"]["epoch"]
-                        .as_u64()
-                        .is_some_and(|epoch| epoch != interrupted_epoch)
+                    && epoch != interrupted_epoch
+                    && obs.context["kdnet_observed_run_epoch"].as_u64() == Some(epoch)
+                    && super::session_model::kdnet_target_event_is_recent(&obs, Timestamp::now()))
+                .then_some((obs, epoch))
             });
-            let Some(snapshot) = snapshot else {
+            let Some((snapshot, epoch)) = observed_run else {
                 return Err(ServiceError::Rpc(
-                    "KDNET close requires a running target; resume it with g before closing".into(),
+                    "KDNET close requires an observed running target; confirm the target and resume it with g before closing".into(),
                 ));
             };
+            let status = self.supervisor.check_kdnet_close(&session.worker, epoch)?;
+            if !status.accepted {
+                let guidance = if status.code == "kdnet_breakpoints_not_clear" {
+                    "interrupt the target, clear enabled breakpoints with bc, then resume it with g"
+                } else {
+                    "confirm the current run and breakpoints before closing"
+                };
+                return Err(ServiceError::Rpc(format!(
+                    "KDNET close could not be confirmed ({}); {guidance}",
+                    status.code
+                )));
+            }
+            if !super::session_model::kdnet_target_event_is_recent(&snapshot, Timestamp::now()) {
+                return Err(ServiceError::Rpc(
+                    "KDNET running observation expired during close; confirm the target and resume it with g before closing".into(),
+                ));
+            }
             Some(snapshot)
         } else {
             None
@@ -488,6 +510,7 @@ impl ServiceHost {
             failures: vec![],
             uncleaned_worker: None,
         };
+        let hint_identity = self.node_scratch.is_none().then_some(failure_identity);
         for dbgeng_dirs in
             debug_worker_dbgeng_attempts(&request.target, &self.capabilities.dbgeng_dirs)
         {
@@ -510,7 +533,7 @@ impl ServiceHost {
                 Err(error) => {
                     result.failures.push(add_debug_access_denied_hint(
                         error.to_string(),
-                        failure_identity,
+                        hint_identity,
                     ));
                     break;
                 }
@@ -537,6 +560,13 @@ impl ServiceHost {
                             message,
                             Duration::from_millis(u64::from(timeout_ms) + 10_000),
                         )
+                    } else if self.node_scratch.is_some() {
+                        // Allow DbgEng's initial attach event and detach-on-exit setup.
+                        self.supervisor.request_worker_with_timeout(
+                            &worker,
+                            message,
+                            Duration::from_secs(40),
+                        )
                     } else {
                         self.supervisor.request_worker(&worker, message)
                     }
@@ -559,13 +589,13 @@ impl ServiceHost {
                 }
                 Ok(WorkerResponse::Failed { code, message, .. }) => result
                     .failures
-                    .push(debug_start_failure_message(code, message, failure_identity).to_string()),
+                    .push(debug_start_failure_message(code, message, hint_identity).to_string()),
                 Ok(other) => result
                     .failures
                     .push(format!("unexpected opening response: {other:?}")),
                 Err(error) => result.failures.push(add_debug_access_denied_hint(
                     error.to_string(),
-                    failure_identity,
+                    hint_identity,
                 )),
             }
             match self.supervisor.kill_worker(&worker) {

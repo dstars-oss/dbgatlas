@@ -4,6 +4,7 @@ use dbgatlas_model::{
     OperationDetails, ProcessOwnership, Session, SessionKind, SessionLifecycle, StateObservation,
     TargetBinding, TargetState, WorkerBinding, WorkspaceRef,
 };
+use dbgatlas_worker_protocol::KDNET_TARGET_OBSERVATION_MAX_AGE_MS;
 
 impl ServiceHost {
     pub(super) fn open_session_record(
@@ -21,10 +22,10 @@ impl ServiceHost {
         let (env, context) = if selected == "local" {
             (control.clone(), json!({}))
         } else {
-            let instance = self
+            let (instance, native) = self
                 .node_gateway
-                .active_dump_node(selected)
-                .ok_or_else(|| ServiceError::Rpc("dump node unavailable".into()))?;
+                .active_debug_node(selected)
+                .ok_or_else(|| ServiceError::Rpc("debug node unavailable".into()))?;
             (
                 Environment {
                     id: selected.into(),
@@ -32,7 +33,7 @@ impl ServiceHost {
                     os: Some("windows".into()),
                     architecture: None,
                 },
-                json!({"node_instance":instance}),
+                json!({"node_instance":instance,"node_native":native}),
             )
         };
         let target_kind = target
@@ -299,7 +300,11 @@ impl ServiceHost {
         if session.kind == SessionKind::Debug {
             session.lifecycle = SessionLifecycle::Active;
         }
-        session.connection = ConnectionState::Connected;
+        session.connection = if session.target.kind == "kernel" {
+            ConnectionState::Unknown
+        } else {
+            ConnectionState::Connected
+        };
         session.updated_at = Timestamp::now();
         session.capabilities = if backend == "dbgeng" {
             vec!["exec".into(), "close".into(), "force_close".into()]
@@ -335,7 +340,9 @@ impl ServiceHost {
                 }
                 session.target_state.state = TargetState::Unknown;
                 session.target_state.source = "worker_disconnected".into();
-                session.target_state.observed_at = Timestamp::now();
+                if session.target.kind != "kernel" {
+                    session.target_state.observed_at = Timestamp::now();
+                }
             }
             session.updated_at = Timestamp::now();
             session.cleanup.complete = cleanup_complete;
@@ -420,11 +427,13 @@ impl ServiceHost {
         let params: SessionParams = parse_params(params)?;
         let worker = {
             let state = self.lock_state()?;
-            let terminal = state
+            let teardown = state
                 .summaries
                 .get(params.session_id.id.as_str())
-                .is_some_and(|s| s.lifecycle.is_terminal());
-            if terminal {
+                .is_some_and(|s| {
+                    s.lifecycle.is_terminal() || s.lifecycle == SessionLifecycle::Closing
+                });
+            if teardown {
                 None
             } else {
                 state
@@ -468,14 +477,13 @@ impl ServiceHost {
                 }
                 self.record_worker_exit(&params.session_id)?;
             } else {
-                let snapshot = self.supervisor.snapshot(&worker);
                 let mut state = self.lock_state()?;
                 if let Some(session) = state.summaries.get_mut(params.session_id.id.as_str()) {
                     let process_exit_observed =
                         session.target.process.as_ref().is_some_and(|process| {
                             crate::process_identity::is_alive(process).ok() == Some(false)
                         });
-                    if let Some(mut snapshot) = snapshot {
+                    if let Some(mut snapshot) = self.supervisor.snapshot(&worker) {
                         if process_exit_observed {
                             snapshot.target_state = TargetState::Exited;
                         }
@@ -507,11 +515,25 @@ impl ServiceHost {
             session.updated_at = Timestamp::now();
             self.persist_session(session)?;
         }
+        if super::dump_session::is_native(session) && !session.lifecycle.is_terminal() {
+            if let Some(observation) = self.node_gateway.dumps.observation(
+                &session.backend_environment.id,
+                serde_json::from_value(session.context["node_instance"].clone())?,
+                &session.session_id,
+            ) {
+                if observation.lifecycle != SessionLifecycle::Closed
+                    && super::dump_session::apply_observation(session, observation)
+                {
+                    self.persist_session(session)?;
+                }
+            }
+        }
         let mut value = serde_json::to_value(&*session)?;
         if session.backend_environment.id != "local" && !session.lifecycle.is_terminal() {
             let instance = self
                 .node_gateway
-                .active_dump_node(&session.backend_environment.id);
+                .active_debug_node(&session.backend_environment.id)
+                .map(|(id, _)| id);
             value["connection"] = json!(if instance.is_some()
                 && json!(instance) == session.context["node_instance"]
             {
@@ -520,8 +542,74 @@ impl ServiceHost {
                 "disconnected"
             });
         }
+        if super::dump_session::is_native(session)
+            && value["connection"] == "disconnected"
+            && value["target_state"]["state"] != "offline"
+            && value["target_state"]["state"] != "unknown"
+            && value["target_state"]["state"] != "exited"
+        {
+            value["target_state"]["last_known"] = value["target_state"]["state"].clone();
+            value["target_state"]["state"] = json!("unknown");
+        }
         Ok(value)
     }
+}
+
+const KDNET_STALE_SOURCE: &str = "kdnet_observation_stale";
+
+pub(super) fn kdnet_target_event_is_recent(
+    snapshot: &dbgatlas_worker_protocol::WorkerSnapshot,
+    now: Timestamp,
+) -> bool {
+    snapshot.context["kdnet_target_event_at"]["unix_millis"]
+        .as_u64()
+        .and_then(|time| now.unix_millis.checked_sub(time))
+        .is_some_and(|age| age < KDNET_TARGET_OBSERVATION_MAX_AGE_MS)
+}
+
+fn kdnet_observation(
+    snapshot: &dbgatlas_worker_protocol::WorkerSnapshot,
+    previous: &StateObservation,
+    now: Timestamp,
+) -> (ConnectionState, StateObservation) {
+    let confirmation = snapshot
+        .context
+        .get("kdnet_target_observation")
+        .and_then(|value| serde_json::from_value::<StateObservation>(value.clone()).ok());
+    let engine_connected = snapshot.context["kdnet_connection"] == "connected";
+    let recent_target_event = kdnet_target_event_is_recent(snapshot, now);
+    if let Some(confirmed) = confirmation.as_ref().filter(|confirmed| {
+        engine_connected
+            && recent_target_event
+            && snapshot.target_state == confirmed.state
+            && !(previous.source == KDNET_STALE_SOURCE
+                && previous.observed_at == confirmed.observed_at)
+    }) {
+        return (ConnectionState::Connected, confirmed.clone());
+    }
+
+    let connection = if snapshot.context["kdnet_connection"] == "disconnected" {
+        ConnectionState::Disconnected
+    } else {
+        ConnectionState::Unknown
+    };
+    let (last_known, observed_at) = confirmation
+        .map(|confirmed| (Some(confirmed.state), confirmed.observed_at))
+        .unwrap_or((previous.last_known, previous.observed_at));
+    let source = if engine_connected {
+        KDNET_STALE_SOURCE
+    } else {
+        "backend_api"
+    };
+    (
+        connection,
+        StateObservation {
+            state: TargetState::Unknown,
+            observed_at,
+            source: source.into(),
+            last_known,
+        },
+    )
 }
 
 pub(super) fn apply_snapshot(
@@ -550,23 +638,97 @@ pub(super) fn apply_snapshot(
         session.target.process = None;
         session.target.created_by_session = false;
     }
+    let now = Timestamp::now();
     if session.target.kind == "kernel" {
-        session.connection = match snapshot.context["kdnet_connection"].as_str() {
-            Some("connected") => ConnectionState::Connected,
-            Some("disconnected") => ConnectionState::Disconnected,
-            _ => ConnectionState::Unknown,
+        (session.connection, session.target_state) =
+            kdnet_observation(&snapshot, &session.target_state, now);
+        snapshot.context["kdnet_connection"] = json!(session.connection);
+        snapshot.context["engine"]["observed_at"] = json!(snapshot.observed_at);
+    } else {
+        session.target_state = StateObservation {
+            state: snapshot.target_state,
+            observed_at: snapshot.observed_at,
+            source: "backend_api".into(),
+            last_known: if session.target_state.state == TargetState::Unknown {
+                session.target_state.last_known
+            } else {
+                Some(session.target_state.state)
+            },
         };
     }
-    session.target_state = StateObservation {
-        state: snapshot.target_state,
-        observed_at: snapshot.observed_at,
-        source: "backend_api".into(),
-        last_known: if session.target_state.state == TargetState::Unknown {
-            session.target_state.last_known
-        } else {
-            Some(session.target_state.state)
-        },
-    };
     session.context = snapshot.context;
-    session.updated_at = Timestamp::now();
+    session.updated_at = now;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbgatlas_worker_protocol::WorkerSnapshot;
+
+    #[test]
+    fn kdnet_ages_the_target_confirmation_and_recovers_on_a_new_one() {
+        let at = |unix_millis| Timestamp { unix_millis };
+        let running = StateObservation {
+            state: TargetState::Running,
+            observed_at: at(100),
+            source: "backend_api".into(),
+            last_known: Some(TargetState::Running),
+        };
+        let mut snapshot = WorkerSnapshot {
+            sequence: 2,
+            target_process: None,
+            target_state: TargetState::Running,
+            observed_at: at(100),
+            context: json!({"kdnet_connection":"connected","kdnet_target_observation":running,
+                            "kdnet_target_event_at":at(100)}),
+        };
+        assert_eq!(
+            kdnet_observation(&snapshot, &running, at(100)),
+            (ConnectionState::Connected, running.clone())
+        );
+        snapshot.context["kdnet_target_observation"]["observed_at"] = json!(at(9_100));
+        assert_eq!(
+            kdnet_observation(&snapshot, &running, at(10_100)).0,
+            ConnectionState::Unknown
+        );
+        snapshot.context["kdnet_target_observation"]["observed_at"] = json!(at(100));
+
+        // A new worker message with unchanged target evidence cannot refresh KDNET.
+        snapshot.sequence += 1;
+        snapshot.observed_at = at(10_100);
+        let (connection, stale) = kdnet_observation(&snapshot, &running, at(10_100));
+        assert_eq!(connection, ConnectionState::Unknown);
+        assert_eq!(stale.state, TargetState::Unknown);
+        assert_eq!(stale.last_known, Some(TargetState::Running));
+        assert_eq!(stale.observed_at, at(100));
+        assert_eq!(stale.source, KDNET_STALE_SOURCE);
+        assert_eq!(
+            kdnet_observation(&snapshot, &stale, at(5_100)).0,
+            ConnectionState::Unknown
+        );
+
+        snapshot.context["kdnet_connection"] = json!("disconnected");
+        let (connection, disconnected) = kdnet_observation(&snapshot, &stale, at(10_101));
+        assert_eq!(connection, ConnectionState::Disconnected);
+        assert_eq!(disconnected.last_known, Some(TargetState::Running));
+        assert_eq!(disconnected.observed_at, at(100));
+
+        let stopped = StateObservation {
+            state: TargetState::Stopped,
+            observed_at: at(11_000),
+            last_known: Some(TargetState::Stopped),
+            ..running
+        };
+        snapshot.target_state = TargetState::Stopped;
+        snapshot.context = json!({"kdnet_connection":"connected","kdnet_target_observation":stopped,
+                                  "kdnet_target_event_at":at(11_000)});
+        assert_eq!(
+            kdnet_observation(&snapshot, &disconnected, at(11_000)),
+            (ConnectionState::Connected, stopped.clone())
+        );
+        let (connection, stale) = kdnet_observation(&snapshot, &stopped, at(21_000));
+        assert_eq!(connection, ConnectionState::Unknown);
+        assert_eq!(stale.last_known, Some(TargetState::Stopped));
+        assert_eq!(stale.observed_at, at(11_000));
+    }
 }

@@ -33,7 +33,7 @@ flowchart TB
 
 控制端位置、后端进程所在环境、目标所在环境分别表达。本机是默认执行环境，不是所有路径和 PID 的全局解释空间。
 
-- 远端后端：Windows 节点安装客户端后主动连接控制服务。客户端部署、环境注册与心跳走独立 TLS 监听。已接入的 Windows Dump 诊断由节点使用同一套进程监管器启动会话专用 worker。控制服务保存 `control_environment` 和 `backend_environment`，目标文件名、worker PID 和进程创建时间归属后端环境。节点按会话和执行 ID 交付诊断结果。[已验收的 Dump 会话架构图](node-dump-architecture.drawio)
+- 远端后端：Windows 节点安装客户端后主动连接控制服务。客户端部署、环境注册、心跳和执行消息走独立 TLS 监听。节点用本机执行器启动会话专用 worker，并按会话和执行 ID 交付结果。启用 `debug.user_mode.v1` 的节点可打开本地 Dump、启动或附加进程，并在执行命令期间继续收取取消和中断。控制服务保存 `control_environment` 和 `backend_environment`，目标、worker PID 和进程创建时间归属节点。[Dump 会话架构图](node-dump-architecture.drawio)
 - 原生远程目标：调试器通过其原生调试协议连接另一个环境中的目标。
 - 两者可组合；离线 Dump/回放在后端环境中打开，产生记录的原环境只作为来源信息保存。
 
@@ -79,7 +79,7 @@ CLI、MCP 和管理页面必须复用平台业务实现。这里的控制层是�
 1. 迭代 2 建立环境/会话模型与进程执行边界，本机路径完整运行。允许为表达新模型作最小必要 API/schema 调整，不要求保留把 worker 当会话的假设。
 2. 迭代 3 明确命令等待、中断和长操作交互；不得将现有超时杀 worker 行为描述为目标规格。
 3. 迭代 4 实现历史存储，迭代 8 将按目标身份关联跨会话历史。历史保留不等于调试器进程可恢复。
-4. 迭代 6 已验证 Windows 节点接入和远端 minidump 诊断。迭代 7 通过安装态 MCP 的 `session.open` 打开 `kind: kdnet`，由调试主机上的专用 DbgEng worker 持有会话。目标内核暂停期间，worker 继续响应调试命令。会话记录将调试主机标为后端环境，将目标标为外部内核。已在 NT10 验证连接、暂停、读取、恢复和历史读回。随后补齐 Windows 节点上的用户态 Dump 分析、进程启动与附加。[双机验收记录](iteration-7-kernel-validation.md)
+4. 迭代 6 已验证 Windows 节点接入和远端 minidump 诊断。迭代 7 通过安装态 MCP 的 `session.open` 打开 `kind: kdnet`，由调试主机上的专用 DbgEng worker 持有会话。目标内核暂停期间，worker 继续响应调试命令。会话记录将调试主机标为后端环境，将目标标为外部内核。用户态调试通过 Windows 节点运行，支持 Dump 原生命令、进程启动和附加。[双机验收记录](iteration-7-kernel-validation.md)
 5. GDB、官方 DbgX MCP 等接入方案按实际能力验证选择，不强制所有后端使用 C++ DLL，不预先替换现有 DbgEng。
 
 当前 `/rpc` 和 `/mcp` 使用 loopback 并校验浏览器 `Origin`。Windows 节点使用管理员在本机选定的 IP 和端口接入。安装包固定服务端证书，节点注册后用独立凭据报告心跳。安装与验证命令见[安装配置](install-configuration.md)及根目录 AGENTS.md。

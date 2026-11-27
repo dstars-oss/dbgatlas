@@ -375,7 +375,7 @@ impl WorkerState {
         let mut context = serde_json::json!({
             "thread_id": engine.thread_id,
             "frame_index": engine.frame_index,
-            "target_control": !self.observation_only && !self.file_target && !self.kdnet_wait_failed,
+            "target_control": !self.observation_only && !self.file_target && (!self.kdnet_wait_failed || status == 1),
         });
         if self.kdnet_target {
             context["kdnet_connection"] = serde_json::json!(match status {

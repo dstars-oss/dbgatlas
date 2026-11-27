@@ -52,6 +52,10 @@ Session 和 Operation 是两个核心业务资源。环境、目标、后端、�
 
 当前 DbgEng 回报引擎运行状态、系统 PID、线程索引和可用的栈帧索引。对于 Windows 用户态小型和标准 Dump，被动状态快照将可选的栈帧索引留空，避免打开会话和读取寄存器时隐式加载栈符号。需要栈或符号的分析通过原生命令执行。NO_DEBUGGEE 也可能由 detach 引起，因此不能直接解释为目标已退出。完整事件消费、回放位置和可靠目标中断在迭代 3 深化。
 
+KDNET 会话只将最近 10 秒的目标观测用作当前状态。观测过期时，`connection` 和 `target_state.state` 显示为 `unknown`，`last_known` 和 `observed_at` 保留最后一次确认的目标状态与时间。调试主机上的 worker 仍可等待事件并接受显式中断。新目标事件可以恢复确认，worker 心跳、普通输出，以及在状态过期后收到的本地继续命令响应都不刷新观测。连接健康但长时间没有调试事件时也适用这条规则。[DbgEng 执行模型](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/debugging-session-and-execution-model)
+
+KDNET 的普通关闭要求运行观测仍有效。worker 在进入事件等待前检查启用的断点，收到关闭请求后经控制通道核对本轮继续事件及断点变更。若有启用断点，先用 `session.interrupt` 暂停目标，执行 `bc` 清除断点，再用 `g` 继续并关闭。检查失败时保留会话，调用方可重新确认现场。检查通过到 worker 退出之间仍可能发生新的目标事件。[微软 KD 关闭说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/ending-a-debugging-session-in-kd)
+
 ## 操作与记录
 
 每个业务动作分配操作 ID，保存会话、动作、原始命令或结构化输入、实际执行时的 worker/目标/现场快照、状态、时间和零到多个输出。打开、命令、现场读取、取消请求、关闭均记账。读取已有摘要、轮询状态和读取历史文件默认不再生成业务操作。

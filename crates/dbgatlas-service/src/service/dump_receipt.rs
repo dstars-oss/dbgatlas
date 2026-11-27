@@ -75,7 +75,7 @@ impl Archived {
         let mut bytes = Vec::new();
         workspace
             .open_artifact_read(&meta.relative_path)?
-            .take((MAX_OUTPUT * 6 + 4097) as u64)
+            .take((crate::dump_protocol::MAX_NODE_MESSAGE + 1) as u64)
             .read_to_end(&mut bytes)?;
         let receipt: Receipt = serde_json::from_slice(&bytes)?;
         if receipt.execution_id != *id
@@ -97,24 +97,39 @@ impl Archived {
         match self.receipt.outcome {
             Outcome::Failed { .. } => OperationStatus::Failed,
             Outcome::Unknown { .. } => OperationStatus::Unknown,
+            Outcome::Native { ref result } => result.status.clone(),
             _ => OperationStatus::Success,
         }
     }
     fn output(&self) -> Result<&str, &str> {
-        match &self.receipt.outcome {
-            Outcome::Output { text, sha256 }
-                if text.len() <= MAX_OUTPUT
-                    && format!("{:x}", Sha256::digest(text.as_bytes())) == *sha256 =>
-            {
-                Ok(text)
+        let output = match &self.receipt.outcome {
+            Outcome::Output { text, sha256 } => (text, sha256),
+            Outcome::Native { result } => match &result.output {
+                Some(output) => (&output.text, &output.sha256),
+                None => return result.output_error.as_deref().map_or(Ok(""), Err),
+            },
+            Outcome::OutputUnavailable { message } | Outcome::Unknown { message } => {
+                return Err(message);
             }
-            Outcome::Output { .. } => Err("invalid diagnostic output digest or length"),
-            Outcome::OutputUnavailable { message } | Outcome::Unknown { message } => Err(message),
-            _ => Ok(""),
+            _ => return Ok(""),
+        };
+        let (text, sha256) = output;
+        if text.len() > MAX_OUTPUT || format!("{:x}", Sha256::digest(text.as_bytes())) != *sha256 {
+            return Err("invalid node output digest or length");
         }
+        Ok(text)
+    }
+
+    fn output_gap(&self) -> Option<&str> {
+        self.output().err().or_else(|| match &self.receipt.outcome {
+            Outcome::Native { result } => result.output_error.as_deref().or_else(|| {
+                (result.status == OperationStatus::Unknown).then_some(result.summary.as_str())
+            }),
+            _ => None,
+        })
     }
     pub(super) fn value(&self) -> Value {
-        let gap = self.output().err();
+        let gap = self.output_gap();
         json!({"historical":true,"finalized":true,"execution_id":self.receipt.execution_id,"session_id":self.receipt.session_id,"action":execution::action_name(&self.record.capability),"status":self.status(),"sequence":self.record.details.update_seq,"summary":self.record.summary,"input":self.record.details.input,"execution_context":self.record.details.execution_context,"artifact_refs":self.record.artifacts,"receipt_ref":self.reference,"raw_output_ref":self.record.raw_output,"output_error":gap,"output_complete":gap.is_none(),"created_at":self.record.created_at})
     }
     pub(super) fn read(
@@ -133,8 +148,8 @@ impl Archived {
                 ..Default::default()
             }
         };
-        let output = self.output();
-        let text = output.unwrap_or("");
+        let text = self.output().unwrap_or("");
+        let gap = self.output_gap().is_some();
         let start = pos.offsets.first().copied().unwrap_or(u64::MAX) as usize;
         if start > text.len() || !text.is_char_boundary(start) {
             return Err(ServiceError::Rpc("invalid receipt offset".into()));
@@ -153,7 +168,7 @@ impl Archived {
         }
         pos.offsets[0] = end as u64;
         Ok(
-            json!({"items":items,"historical":true,"next_cursor":cursors.encode(&pos),"has_more":end<text.len(),"complete":end==text.len()&&output.is_ok(),"gap":output.is_err()}),
+            json!({"items":items,"historical":true,"next_cursor":cursors.encode(&pos),"has_more":end<text.len(),"complete":end==text.len()&&!gap,"gap":gap}),
         )
     }
 }

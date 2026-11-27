@@ -13,6 +13,12 @@ struct InteractionState final {
     uint64_t sequence = 0;
     uint64_t dropped = 0;
     std::atomic<uint64_t> event_epoch{0};
+    std::atomic<uint64_t> running_epoch{0};
+    std::atomic<uint64_t> stop_epoch{0};
+    std::atomic<uint64_t> stop_observed_at_ms{0};
+    std::atomic<uint64_t> wait_timeout_epoch{0};
+    std::atomic<uint64_t> wait_returned_epoch{0};
+    std::atomic<uint64_t> breakpoint_revision{0};
     std::atomic<uint64_t> allocation_gaps{0};
     HANDLE output = INVALID_HANDLE_VALUE;
     uint64_t output_bytes = 0;
@@ -55,6 +61,29 @@ public:
         return DEBUG_STATUS_NO_CHANGE;
     }
     HRESULT STDMETHODCALLTYPE ChangeEngineState(ULONG flags, ULONG64 argument) override {
+        if (flags == DEBUG_CES_EXECUTION_STATUS) {
+            if (const auto epoch = state_->event_epoch.load()) {
+                const auto status = argument & DEBUG_STATUS_MASK;
+                if (argument & DEBUG_STATUS_WAIT_TIMEOUT) {
+                    state_->wait_timeout_epoch.store(epoch);
+                } else if (status == DEBUG_STATUS_GO || status == DEBUG_STATUS_GO_HANDLED ||
+                           status == DEBUG_STATUS_GO_NOT_HANDLED) {
+                    state_->running_epoch.store(epoch);
+                } else {
+                    // Disallow close even while DbgEng is still processing a stop.
+                    state_->running_epoch.store(0);
+                    if (!(argument & DEBUG_STATUS_INSIDE_WAIT) && status == DEBUG_STATUS_BREAK) {
+                        const auto now = std::chrono::system_clock::now().time_since_epoch();
+                        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(now);
+                        state_->stop_observed_at_ms.store(static_cast<uint64_t>(millis.count()));
+                        state_->stop_epoch.store(epoch);
+                    }
+                }
+            }
+        } else if (flags & DEBUG_CES_EXECUTION_STATUS) {
+            state_->running_epoch.store(0);
+        }
+        if (flags & DEBUG_CES_BREAKPOINTS) ++state_->breakpoint_revision;
         if (flags & DEBUG_CES_EXECUTION_STATUS) state_->record(4, flags, argument);
         return DEBUG_STATUS_NO_CHANGE;
     }

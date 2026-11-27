@@ -308,6 +308,7 @@ pub struct ServiceHost {
     capabilities: ServiceCapabilities,
     executions: Arc<execution::Coordinator>,
     execution_scope: Option<execution::Scope>,
+    node_scratch: Option<Arc<tempfile::TempDir>>,
     #[cfg(test)]
     ttd_runner: Arc<dyn TtdRecorderRunner>,
     #[cfg(test)]
@@ -331,6 +332,8 @@ mod host_service;
 mod host_worker_ops;
 mod management;
 mod mcp_protocol;
+#[cfg(windows)]
+pub(crate) mod native_node;
 mod node_gateway;
 mod output_read;
 mod recording_executor;
@@ -537,6 +540,15 @@ pub struct WorkerCreateRequest {
 }
 
 pub trait WorkerSupervisor: Send + Sync {
+    fn check_kdnet_close(
+        &self,
+        _worker: &WorkerHandle,
+        _expected_epoch: u64,
+    ) -> Result<dbgatlas_worker_protocol::WorkerControlResponse, ServiceError> {
+        Err(ServiceError::Worker(
+            "KDNET close verification is unsupported by this supervisor".into(),
+        ))
+    }
     fn interrupt_worker(
         &self,
         _worker: &WorkerHandle,
@@ -984,6 +996,16 @@ impl ProcessWorkerSupervisor {
 }
 
 impl WorkerSupervisor for ProcessWorkerSupervisor {
+    fn check_kdnet_close(
+        &self,
+        worker: &WorkerHandle,
+        expected_epoch: u64,
+    ) -> Result<dbgatlas_worker_protocol::WorkerControlResponse, ServiceError> {
+        self.control_worker(
+            worker,
+            dbgatlas_worker_protocol::WorkerControlAction::CheckKdnetClose { expected_epoch },
+        )
+    }
     fn interrupt_worker(
         &self,
         worker: &WorkerHandle,

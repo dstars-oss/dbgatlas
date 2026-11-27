@@ -680,6 +680,17 @@ impl Drop for DbgEngSession {
     }
 }
 
+/// Read the local live kernel's native target description and release the debugger.
+#[cfg(windows)]
+pub fn local_kernel_info(dbgeng_dir: &Path) -> Result<String, DbgEngError> {
+    let dir = runtime_path_to_cstring(&dbgeng_dir.canonicalize()?)?;
+    let mut view = dbgatlas_dbgeng_sys::DA_DbgEngTextView::default();
+    status_to_result(unsafe {
+        dbgatlas_dbgeng_sys::da_dbgeng_local_kernel_info(dir.as_ptr(), &mut view)
+    })?;
+    text_view_to_string(view)
+}
+
 #[cfg(windows)]
 pub fn native_version() -> Result<NativeVersion, DbgEngError> {
     let mut version = dbgatlas_dbgeng_sys::DA_DbgEngVersion {

@@ -1,7 +1,8 @@
 use super::*;
 use dbgatlas_dbgeng::{ActivityKind, InterruptHandle, InterruptKind};
 use dbgatlas_worker_protocol::{
-    WorkerControlAction, WorkerControlRequest, WorkerControlResponse, WorkerMessage, WorkerSnapshot,
+    KDNET_TARGET_OBSERVATION_MAX_AGE_MS, WorkerControlAction, WorkerControlRequest,
+    WorkerControlResponse, WorkerMessage, WorkerSnapshot,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -21,12 +22,21 @@ pub(super) struct Shared {
     closing: bool,
     stop: bool,
     snapshot: Option<WorkerSnapshot>,
+    kdnet_clear_breakpoint_revision: Option<u64>,
     sequence: u64,
     transport_gaps: u64,
 }
 
 type Frame = WorkerEnvelope<WorkerMessage>;
 type Outgoing = (Frame, Option<mpsc::SyncSender<()>>);
+
+#[derive(Clone, Copy)]
+enum TargetObservation {
+    Cached,
+    Resume,
+    Opened,
+    StoppedAt(u64),
+}
 
 fn response(id: String, result: WorkerResponse, snapshot: Option<WorkerSnapshot>) -> Frame {
     let mut frame = WorkerEnvelope::new(id, WorkerMessage::Response { result });
@@ -82,6 +92,24 @@ fn control_request(
         let Some(control) = state.control.clone() else {
             return rejected("unsupported");
         };
+        if let WorkerControlAction::CheckKdnetClose { expected_epoch } = request.action {
+            if activity.kind != ActivityKind::EventWait || activity.epoch != expected_epoch {
+                return rejected("stale_execution");
+            }
+            let Some(revision) = state.kdnet_clear_breakpoint_revision else {
+                return rejected("kdnet_breakpoints_not_clear");
+            };
+            return match control.kdnet_close_ready(expected_epoch, revision) {
+                Ok(true) => WorkerControlResponse {
+                    accepted: true,
+                    code: "kdnet_close_ready".into(),
+                    epoch: Some(expected_epoch),
+                    native_hresult: None,
+                },
+                Ok(false) => rejected("kdnet_run_or_breakpoints_changed"),
+                Err(error) => rejected(&error.to_string()),
+            };
+        }
         (activity, control)
     };
     let kind = match request.action {
@@ -133,9 +161,19 @@ fn owner_snapshot(
     phase: &str,
     epoch: Option<u64>,
     native_hr: Option<i32>,
+    target_observation: TargetObservation,
 ) -> Option<WorkerSnapshot> {
     let mut observed = worker.snapshot()?;
+    let kdnet_clear_breakpoint_revision = if worker.kdnet_target && phase == "waiting_for_event" {
+        worker
+            .session
+            .as_ref()
+            .and_then(|session| session.clear_breakpoint_revision().ok().flatten())
+    } else {
+        None
+    };
     let mut state = worker.interaction.lock().unwrap();
+    state.kdnet_clear_breakpoint_revision = kdnet_clear_breakpoint_revision;
     if let Some(previous) = state.snapshot.as_ref() {
         if previous.target_state == dbgatlas_model::TargetState::Exited
             && observed.target_state == dbgatlas_model::TargetState::Unknown
@@ -148,10 +186,66 @@ fn owner_snapshot(
             "input_required",
             "output",
             "execution_start",
+            "kdnet_target_observation",
+            "kdnet_target_event_at",
+            "kdnet_observed_run_epoch",
         ] {
             if let Some(value) = previous.context.get(name) {
                 observed.context[name] = value.clone();
             }
+        }
+    }
+    if worker.kdnet_target
+        && observed.context["kdnet_connection"] == "connected"
+        && matches!(
+            observed.target_state,
+            dbgatlas_model::TargetState::Running | dbgatlas_model::TargetState::Stopped
+        )
+    {
+        let now = observed.observed_at;
+        let event_at = match target_observation {
+            TargetObservation::Opened => Some(now),
+            TargetObservation::StoppedAt(unix_millis) => Some(Timestamp { unix_millis }),
+            _ => None,
+        };
+        if let Some(event_at) = event_at {
+            observed.context["kdnet_target_event_at"] = serde_json::json!(event_at);
+        }
+        let recent = observed.context["kdnet_target_event_at"]["unix_millis"]
+            .as_u64()
+            .and_then(|last| now.unix_millis.checked_sub(last))
+            .is_some_and(|age| age < KDNET_TARGET_OBSERVATION_MAX_AGE_MS);
+        // A local GO response can update the state in a recently observed session.
+        // GO and worker output alone cannot re-establish an unconfirmed connection.
+        let confirmation = match target_observation {
+            TargetObservation::Opened => Some((observed.target_state, now)),
+            TargetObservation::StoppedAt(unix_millis)
+                if observed.target_state == dbgatlas_model::TargetState::Stopped || !recent =>
+            {
+                Some((
+                    dbgatlas_model::TargetState::Stopped,
+                    Timestamp { unix_millis },
+                ))
+            }
+            TargetObservation::StoppedAt(_) | TargetObservation::Resume if recent => {
+                Some((observed.target_state, now))
+            }
+            _ => None,
+        };
+        if let Some((target_state, observed_at)) = confirmation {
+            observed.context["kdnet_target_observation"] =
+                serde_json::json!(dbgatlas_model::StateObservation {
+                    state: target_state,
+                    observed_at,
+                    source: "backend_api".into(),
+                    last_known: Some(target_state),
+                });
+            observed.context["kdnet_observed_run_epoch"] =
+                if target_state == dbgatlas_model::TargetState::Running {
+                    serde_json::json!(epoch)
+                } else {
+                    serde_json::Value::Null
+                };
         }
     }
     observed.context["engine"]["state"] = serde_json::json!(phase);
@@ -364,6 +458,7 @@ pub(super) fn run(
             request.message,
             WorkerRequest::CloseSession { .. } | WorkerRequest::KillSession { .. }
         );
+        let opening = matches!(request.message, WorkerRequest::StartDebugSession { .. });
         let operation = request.message.operation_id().cloned();
         let command_activity = if !terminal {
             worker
@@ -380,7 +475,13 @@ pub(super) fn run(
                 operation: operation.clone(),
                 kind: ActivityKind::Command,
             });
-            let snapshot = owner_snapshot(&worker, "executing", Some(epoch), None);
+            let snapshot = owner_snapshot(
+                &worker,
+                "executing",
+                Some(epoch),
+                None,
+                TargetObservation::Cached,
+            );
             let mut frame = WorkerEnvelope::new("event", WorkerMessage::Event { events: vec![] });
             frame.snapshot = snapshot;
             output.send((frame, None))?;
@@ -389,6 +490,17 @@ pub(super) fn run(
         let native_hr = command_activity
             .map(|epoch| worker.session.as_ref().unwrap().end_activity(epoch))
             .transpose()?;
+        let command_observed_stop = match command_activity {
+            Some(epoch) if worker.kdnet_target => worker
+                .session
+                .as_ref()
+                .unwrap()
+                .activity_observed_stop(epoch)?,
+            _ => None,
+        };
+        if command_observed_stop.is_some() {
+            worker.kdnet_wait_failed = false;
+        }
         if native_hr == Some(0xd000013au32 as i32) {
             if let WorkerResponse::Failed { code, .. } = &mut result {
                 if code == "operation_failed" {
@@ -445,6 +557,18 @@ pub(super) fn run(
             },
             wait_epoch,
             native_hr,
+            if let Some(observed_at) = command_observed_stop {
+                TargetObservation::StoppedAt(observed_at)
+            } else if opening && matches!(result, WorkerResponse::Ok { .. }) {
+                TargetObservation::Opened
+            } else if wait_epoch.is_some()
+                && native_hr == Some(0)
+                && matches!(result, WorkerResponse::DebugCommand { .. })
+            {
+                TargetObservation::Resume
+            } else {
+                TargetObservation::Cached
+            },
         );
         let (ack, received) = mpsc::sync_channel(1);
         output.send((
@@ -464,8 +588,13 @@ pub(super) fn run(
                 state.active = None;
                 state.closing || state.stop
             };
-            if worker.kdnet_target && wait_result != 0 && !closing {
-                worker.kdnet_wait_failed = true;
+            let observed_stop = if worker.kdnet_target && wait_result == 0 && !closing {
+                session.activity_observed_stop(epoch)?
+            } else {
+                None
+            };
+            if worker.kdnet_target && !closing {
+                worker.kdnet_wait_failed = observed_stop.is_none();
             }
             let snapshot = if wait_result == 0x8000000au32 as i32 {
                 // EXIT can leave live execution running behind a synthetic BREAK.
@@ -485,7 +614,15 @@ pub(super) fn run(
                 }
                 stamp(&mut state)
             } else {
-                owner_snapshot(&worker, "idle", None, Some(wait_result))
+                owner_snapshot(
+                    &worker,
+                    "idle",
+                    None,
+                    Some(wait_result),
+                    observed_stop
+                        .map(TargetObservation::StoppedAt)
+                        .unwrap_or(TargetObservation::Cached),
+                )
             };
             let mut frame = WorkerEnvelope::new(
                 "event",

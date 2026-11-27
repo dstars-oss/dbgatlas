@@ -26,7 +26,7 @@ pub(crate) struct DumpNode {
     sessions: HashMap<String, Session>,
     dbgeng_dirs: Vec<PathBuf>,
 }
-fn dump_path(inputs: &Path, file: &str) -> io::Result<PathBuf> {
+pub(crate) fn dump_path(inputs: &Path, file: &str) -> io::Result<PathBuf> {
     if !crate::dump_protocol::valid_file(file) {
         return Err(io::Error::other("invalid dump name"));
     }
@@ -192,6 +192,7 @@ impl DumpNode {
                 }
                 Ok(Outcome::Closed)
             }
+            _ => Err("native debugging is disabled on this node".into()),
         }
     }
     pub(crate) fn reset(&mut self) {

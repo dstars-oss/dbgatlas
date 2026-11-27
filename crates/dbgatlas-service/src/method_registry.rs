@@ -423,7 +423,7 @@ fn execution_descriptors() -> Vec<Value> {
             "session.open",
             "Open a dbgeng session. The service owns opening after the wait budget expires; use the returned session/execution IDs to observe it. Do not automatically replay a launch after losing its response.",
             schema(
-                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"local for KDNET, or an online environment with dump.diagnostics.v1 for a provisioned .dmp filename"},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
+                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"Use local for KDNET. A Windows node with debug.user_mode.v1 accepts its own PID, absolute executable path or provisioned .dmp filename. A dump.diagnostics.v1 node accepts only a provisioned .dmp filename."},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
                 json!(["project_root", "target"]),
             ),
         ),

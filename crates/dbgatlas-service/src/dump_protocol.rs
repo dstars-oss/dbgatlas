@@ -1,11 +1,19 @@
-//! Wire contract for diagnostics on operator-provided Windows minidumps.
-use dbgatlas_model::{OperationRef, SessionRef};
+//! Wire contract for Windows node debugging.
+use dbgatlas_debug::DebugTarget;
+use dbgatlas_model::{
+    CleanupResult, OperationRef, OperationState as OperationStatus, ProcessInstance,
+    SessionLifecycle, SessionRef, StateObservation, WorkerBinding,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const RECONCILE_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
 pub(crate) const MAX_OUTPUT: usize = 256 * 1024;
 pub(crate) const CAPABILITY: &str = "dump.diagnostics.v1";
+pub(crate) const NATIVE_CAPABILITY: &str = "debug.user_mode.v1";
+pub(crate) const MAX_SESSIONS: usize = 8;
+pub(crate) const MAX_NODE_MESSAGE: usize = MAX_OUTPUT * 6 + 64 * 1024;
+pub(crate) const MAX_NODE_REQUEST: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,9 +74,42 @@ pub(crate) fn valid_file(name: &str) -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    Open { file: String },
-    Inspect { view: View },
+    Open {
+        file: String,
+    },
+    Inspect {
+        view: View,
+    },
     Close,
+    NativeOpen {
+        target: DebugTarget,
+        startup_timeout_ms: Option<u64>,
+    },
+    NativeCommand {
+        command: String,
+    },
+    NativeInterrupt {
+        expected_epoch: Option<u64>,
+    },
+    NativeCancel {
+        operation_id: OperationRef,
+    },
+    NativeClose,
+    NativeKill,
+}
+
+impl Action {
+    pub(crate) fn is_native(&self) -> bool {
+        !matches!(self, Self::Open { .. } | Self::Inspect { .. } | Self::Close)
+    }
+
+    pub(crate) fn command(&self) -> Option<&str> {
+        match self {
+            Self::Inspect { view } => Some(view.command()),
+            Self::NativeCommand { command } => Some(command),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,14 +120,52 @@ pub(crate) struct Request {
 }
 impl Request {
     pub(crate) fn valid(&self) -> bool {
-        fn generated(id: &str, prefix: &str) -> bool {
-            id.strip_prefix(prefix)
-                .is_some_and(|v| v.len() == 36 && Uuid::try_parse(v).is_ok())
-        }
         generated(self.session_id.id.as_str(), "session-")
             && generated(self.execution_id.id.as_str(), "op-")
-            && !matches!(&self.action, Action::Open {file} if !valid_file(file))
+            && match &self.action {
+                Action::Open { file } => valid_file(file),
+                Action::NativeOpen { target, .. } => match target {
+                    DebugTarget::File { path } => path.to_str().is_some_and(valid_file),
+                    DebugTarget::Launch { executable, .. } => executable.is_absolute(),
+                    DebugTarget::Attach { .. } => true,
+                    DebugTarget::Kdnet(_) => false,
+                },
+                Action::NativeCancel { operation_id } => generated(operation_id.id.as_str(), "op-"),
+                _ => true,
+            }
     }
+}
+
+fn generated(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .is_some_and(|v| v.len() == 36 && Uuid::try_parse(v).is_ok())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NativeOutcome {
+    pub status: OperationStatus,
+    pub summary: String,
+    pub output: Option<NativeOutput>,
+    pub output_error: Option<String>,
+    pub control: Option<serde_json::Value>,
+    pub observation: Option<Observation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NativeOutput {
+    pub text: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Observation {
+    pub session_id: SessionRef,
+    pub lifecycle: SessionLifecycle,
+    pub worker: Option<WorkerBinding>,
+    pub target_process: Option<ProcessInstance>,
+    pub target_state: StateObservation,
+    pub cleanup: CleanupResult,
+    pub context: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +189,9 @@ pub(crate) enum Outcome {
     Unknown {
         message: String,
     },
+    Native {
+        result: Box<NativeOutcome>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,12 +206,20 @@ pub(crate) struct Poll {
     pub instance: Uuid,
     pub controller: Option<Uuid>,
     pub receipt: Option<Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<OperationRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<Observation>,
 }
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Delivery {
     pub controller: Uuid,
     pub acknowledged: Option<OperationRef>,
     pub request: Option<Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_receipt: Option<OperationRef>,
 }
 
 #[test]

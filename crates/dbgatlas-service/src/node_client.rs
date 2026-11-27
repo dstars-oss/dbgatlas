@@ -148,7 +148,8 @@ impl Client {
         )?;
         stream.write_all(body)?;
         stream.flush()?;
-        let mut reader = BufReader::new(stream.take(16 * 1024));
+        let max_response = crate::dump_protocol::MAX_NODE_REQUEST;
+        let mut reader = BufReader::new(stream.take((max_response + 8192) as u64));
         let mut line = String::new();
         reader.read_line(&mut line)?;
         if line.split_whitespace().nth(1) == Some("403") {
@@ -181,7 +182,7 @@ impl Client {
             }
         }
         let len = len
-            .filter(|&n| n <= 8192)
+            .filter(|&n| n <= max_response)
             .ok_or_else(|| io::Error::other("invalid node response length"))?;
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes)?;
@@ -197,10 +198,11 @@ fn binary_dir() -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use windows::{check, dispatch, install, uninstall};
+pub use windows::{check, dispatch, install, install_with_native_debug, uninstall};
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::service::native_node::{ENABLED_FILE, NativeNode};
     use std::ffi::OsString;
     use std::sync::mpsc;
     use windows_service::service::*;
@@ -208,6 +210,7 @@ mod windows {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
     const NAME: &str = "DbgAtlasNode";
+    const STOP_BUDGET: Duration = Duration::from_secs(120);
 
     fn install_dir() -> io::Result<PathBuf> {
         let root = std::env::var_os("ProgramFiles")
@@ -220,7 +223,7 @@ mod windows {
         for name in crate::WINDOWS_SERVICE_REQUIRED_PAYLOAD_FILES
             .iter()
             .copied()
-            .chain(["node.key", "pairing.json"])
+            .chain(["node.key", "pairing.json", ENABLED_FILE])
         {
             let file = dir.join(name);
             loop {
@@ -306,6 +309,10 @@ mod windows {
     }
 
     pub fn install() -> io::Result<()> {
+        install_with_native_debug(false)
+    }
+
+    pub fn install_with_native_debug(native_debug: bool) -> io::Result<()> {
         let source = binary_dir()?;
         let pairing = fs::read(source.join("pairing.json"))?;
         serde_json::from_slice::<Pairing>(&pairing)?;
@@ -316,6 +323,16 @@ mod windows {
         .map_err(io::Error::other)?;
         let dir = install_dir()?;
         let _lock = installation_lock(&dir)?;
+        match manager.open_service(NAME, ServiceAccess::QUERY_STATUS) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "DbgAtlasNode is already installed",
+                ));
+            }
+            Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {}
+            Err(e) => return Err(io::Error::other(e)),
+        }
         create_install_dir(&dir).map_err(|e| {
             io::Error::new(e.kind(), format!("cannot create {}: {e}", dir.display()))
         })?;
@@ -343,6 +360,9 @@ mod windows {
             fs::create_dir_all(dir.join("inputs"))?;
             fs::write(dir.join("pairing.json"), pairing)?;
             fs::write(dir.join("node.key"), Uuid::new_v4().to_string())?;
+            if native_debug {
+                fs::write(dir.join(ENABLED_FILE), b"debug.user_mode.v1\n")?;
+            }
             Client::load(&dir)?;
             let info = ServiceInfo {
                 name: NAME.into(),
@@ -422,9 +442,17 @@ mod windows {
                 "installed service path does not match node installation",
             ));
         }
-        if svc.query_status().map_err(io::Error::other)?.current_state != ServiceState::Stopped {
-            svc.stop().map_err(io::Error::other)?;
-            let limit = std::time::Instant::now() + Duration::from_secs(25);
+        let state = svc.query_status().map_err(io::Error::other)?.current_state;
+        if state != ServiceState::Stopped {
+            if state != ServiceState::StopPending {
+                if let Err(error) = svc.stop() {
+                    let current = svc.query_status().map_err(io::Error::other)?.current_state;
+                    if !matches!(current, ServiceState::Stopped | ServiceState::StopPending) {
+                        return Err(io::Error::other(error));
+                    }
+                }
+            }
+            let limit = std::time::Instant::now() + STOP_BUDGET;
             while svc.query_status().map_err(io::Error::other)?.current_state
                 != ServiceState::Stopped
             {
@@ -511,76 +539,129 @@ mod windows {
                     ServiceControlAccept::empty()
                 },
                 exit_code: ServiceExitCode::Win32(code),
-                checkpoint: 0,
-                wait_hint: Duration::ZERO,
+                checkpoint: u32::from(current_state == ServiceState::StopPending),
+                wait_hint: if current_state == ServiceState::StopPending {
+                    STOP_BUDGET
+                } else {
+                    Duration::ZERO
+                },
                 process_id: None,
             })
         };
-        let Ok(client) = binary_dir().and_then(|dir| Client::load(&dir)) else {
+        let Ok(dir) = binary_dir() else {
+            let _ = report(ServiceState::Stopped, 13);
+            return;
+        };
+        let Ok(client) = Client::load(&dir) else {
             let _ = report(ServiceState::Stopped, 13);
             return;
         };
         if report(ServiceState::Running, 0).is_err() {
             return;
         }
-        let Ok(mut node) = binary_dir().and_then(|dir| crate::dump_node::DumpNode::new(&dir))
-        else {
+        let Ok(mut node) = crate::dump_node::DumpNode::new(&dir) else {
             let _ = report(ServiceState::Stopped, 13);
             return;
         };
+        let native_enabled = dir.join(ENABLED_FILE).is_file();
+        let mut native = None;
         let mut last_contact = Instant::now();
         let mut poll = crate::dump_protocol::Poll {
             identity: client.identity.clone(),
             instance: Uuid::new_v4(),
             controller: None,
             receipt: None,
+            native: false,
+            accepted: Vec::new(),
+            observations: Vec::new(),
         };
         loop {
-            let delay =
-                match client.poll(&poll) {
-                    Ok(delivery) => {
-                        last_contact = Instant::now();
-                        if poll.controller != Some(delivery.controller) {
-                            node.reset();
-                            poll.receipt = None;
-                            poll.controller = Some(delivery.controller);
-                        }
-                        if poll.receipt.as_ref().is_some_and(|r| {
-                            Some(&r.execution_id) == delivery.acknowledged.as_ref()
-                        }) {
-                            poll.receipt = None
-                        }
-                        if let Some(req) = delivery.request {
-                            if poll.receipt.is_none() {
-                                let outcome = node.run(&req);
-                                poll.receipt = Some(crate::dump_protocol::Receipt {
-                                    execution_id: req.execution_id,
-                                    session_id: req.session_id,
-                                    outcome,
-                                });
-                            }
-                            Duration::from_millis(30)
-                        } else {
-                            Duration::from_secs(1)
-                        }
-                    }
-                    Err(e) => {
-                        if poll.controller.is_some()
-                            && (e.kind() == io::ErrorKind::PermissionDenied
-                                || last_contact.elapsed() >= crate::dump_protocol::RECONCILE_WINDOW)
-                        {
-                            node.reset();
-                            poll.receipt = None;
+            if native_enabled && native.is_none() {
+                native = NativeNode::new(&dir).ok();
+            }
+            poll.native = native.is_some();
+            if let Some(native) = &mut native {
+                native.prepare_poll(&mut poll);
+            }
+            let delay = match client.poll(&poll) {
+                Ok(delivery) => {
+                    last_contact = Instant::now();
+                    if poll.controller != Some(delivery.controller) {
+                        node.reset();
+                        if poll.controller.is_some() {
+                            reset_native(&mut native, &mut poll);
                             poll.instance = Uuid::new_v4();
-                            poll.controller = None;
                         }
-                        Duration::from_secs(2)
+                        poll.receipt = None;
+                        poll.controller = Some(delivery.controller);
                     }
-                };
+                    if poll
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|r| Some(&r.execution_id) == delivery.acknowledged.as_ref())
+                    {
+                        if let (Some(id), Some(native)) = (&delivery.acknowledged, &mut native) {
+                            native.acknowledge(id);
+                        }
+                        poll.receipt = None;
+                    }
+                    if let (Some(id), Some(native)) = (&delivery.deferred_receipt, &mut native) {
+                        native.defer_receipt(id);
+                        poll.receipt = None;
+                    }
+                    if let Some(req) = delivery.request {
+                        if req.action.is_native() {
+                            if let Some(native) = &mut native {
+                                native.start(req);
+                            }
+                        } else if poll.receipt.is_none() {
+                            let outcome = node.run(&req);
+                            poll.receipt = Some(crate::dump_protocol::Receipt {
+                                execution_id: req.execution_id,
+                                session_id: req.session_id,
+                                outcome,
+                            });
+                        }
+                        Duration::from_millis(30)
+                    } else if delivery.deferred_receipt.is_some() {
+                        Duration::from_millis(250)
+                    } else if !poll.accepted.is_empty() {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(1)
+                    }
+                }
+                Err(e) => {
+                    if poll.controller.is_some()
+                        && (e.kind() == io::ErrorKind::PermissionDenied
+                            || last_contact.elapsed() >= crate::dump_protocol::RECONCILE_WINDOW)
+                    {
+                        node.reset();
+                        reset_native(&mut native, &mut poll);
+                        poll.receipt = None;
+                        poll.instance = Uuid::new_v4();
+                        poll.controller = None;
+                    }
+                    Duration::from_secs(2)
+                }
+            };
             if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
                 break;
             }
         }
+        let _ = report(ServiceState::StopPending, 0);
+        drop(node);
+        if let Some(native) = native {
+            native.shutdown();
+        }
         let _ = report(ServiceState::Stopped, 0);
+    }
+
+    fn reset_native(native: &mut Option<NativeNode>, poll: &mut crate::dump_protocol::Poll) {
+        if let Some(native) = native.take() {
+            native.shutdown();
+        }
+        poll.accepted.clear();
+        poll.observations.clear();
     }
 }

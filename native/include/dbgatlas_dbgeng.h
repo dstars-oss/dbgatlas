@@ -92,6 +92,16 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_begin_activity(
     DA_DbgEngSessionHandle* handle, uint32_t kind, uint64_t* epoch); /* 1 command, 2 event wait */
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_end_activity(
     DA_DbgEngSessionHandle* handle, uint64_t epoch, int32_t* native_hresult);
+/* Reports the Unix time in milliseconds of the last target stop in this activity,
+   or zero if not observed. A debugger wait timeout cannot confirm a target stop. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_activity_observed_stop(
+    DA_DbgEngSessionHandle* handle, uint64_t epoch, uint64_t* observed_at_ms);
+/* Query on the owner thread before entering the event wait. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_has_enabled_breakpoints(
+    DA_DbgEngSessionHandle* handle, uint32_t* enabled, uint64_t* revision);
+/* Verifies cached engine callbacks for the given run and breakpoint revision. Does not call COM. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_control_kdnet_close_ready(
+    DA_DbgEngControlHandle* handle, uint64_t epoch, uint64_t breakpoint_revision, uint32_t* ready);
 /* Always waits indefinitely. API wait budgets must never reach this call.
    native_hresult preserves S_OK, E_PENDING, E_UNEXPECTED and other engine outcomes. */
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_wait_event(
@@ -111,6 +121,8 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_detach(DA_DbgEngSessionHandle* handle
 
 DA_DBGENG_EXPORT int32_t da_dbgeng_abi_version(DA_DbgEngVersion* out);
 DA_DBGENG_EXPORT int32_t da_dbgeng_load_runtime(const char* dbgeng_dir_utf8);
+/* One-shot vertarget on this computer's live kernel. Requires an absolute runtime directory. */
+DA_DBGENG_EXPORT int32_t da_dbgeng_local_kernel_info(const char* dbgeng_dir_utf8, DA_DbgEngTextView* out);
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_open_kdnet(
     uint16_t port, const char* key, uint32_t attach_timeout_ms, DA_DbgEngSessionHandle** out_handle);
 DA_DBGENG_EXPORT void da_dbgeng_release_view(void* owner);

@@ -42,7 +42,11 @@ typedef struct DA_DbgEngSessionHandle DA_DbgEngSessionHandle;
 最小 session ABI 包括：
 
 - `da_dbgeng_load_runtime(dbgeng_dir_utf8)`
+- `da_dbgeng_local_kernel_info(dbgeng_dir_utf8, out_text)`（ABI 0.8.0）：传入运行时绝对目录，读取正在运行的本机内核版本。返回文本使用 `da_dbgeng_release_view` 释放。
 - `da_dbgeng_session_open_kdnet(port, key, attach_timeout_ms, out_handle)`：在调试主机上打开 KDNET 会话，等待远端内核的初始事件并核对目标类型。连接超时由独立线程请求退出事件等待。
+- `da_dbgeng_session_activity_observed_stop(handle, epoch, observed_at_ms)`（ABI 0.9.0）读取本轮活动中 DbgEng 确认目标停止的时间。引擎内部等待超时不会被记录为目标停止。
+- `da_dbgeng_session_has_enabled_breakpoints(handle, enabled, revision)`（ABI 0.10.0）：在引擎线程进入事件等待前查询启用的断点，并记录断点变更序号。
+- `da_dbgeng_control_kdnet_close_ready(handle, epoch, breakpoint_revision, ready)`（ABI 0.10.0）：在控制线程核对本轮运行和断点变更，只读取原生回调记录。
 - `da_dbgeng_session_open_file(path_utf8, out_handle)`
 - `da_dbgeng_session_attach_process(pid, out_handle)`
 - `da_dbgeng_session_execute(handle, command_utf8, out_text)`

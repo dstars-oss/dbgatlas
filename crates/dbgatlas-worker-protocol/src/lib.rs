@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
 
-pub const WORKER_PROTOCOL_VERSION: u32 = 9;
+pub const WORKER_PROTOCOL_VERSION: u32 = 10;
+pub const KDNET_TARGET_OBSERVATION_MAX_AGE_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerSnapshot {
@@ -37,6 +38,7 @@ pub struct WorkerControlRequest {
 pub enum WorkerControlAction {
     Interrupt { expected_epoch: u64 },
     Cancel { operation_id: OperationRef },
+    CheckKdnetClose { expected_epoch: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

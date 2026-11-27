@@ -80,7 +80,11 @@ mod execution_cli;
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum NodeCommand {
-    Install,
+    Install {
+        /// Allow the paired controller to run native user-mode debugger commands on this node.
+        #[arg(long)]
+        native_debug: bool,
+    },
     Uninstall,
     /// Send an authenticated heartbeat using the installed node configuration.
     Check,
@@ -393,6 +397,13 @@ enum RecordingCommand {
 #[derive(Subcommand)]
 enum NativeCommand {
     Version,
+    /// Read the running Windows kernel's target description on this computer.
+    #[cfg(windows)]
+    KernelInfo {
+        /// Directory containing the Windows Debugging Tools dbgeng.dll.
+        #[arg(long)]
+        dbgeng_dir: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -413,8 +424,8 @@ fn run() -> Result<()> {
                     node_client::check()?;
                     println!("Node heartbeat accepted.");
                 }
-                NodeCommand::Install => {
-                    node_client::install()?;
+                NodeCommand::Install { native_debug } => {
+                    node_client::install_with_native_debug(native_debug)?;
                     println!("DbgAtlasNode installed and started.");
                 }
                 NodeCommand::Uninstall => {
@@ -1119,6 +1130,25 @@ fn print_doctor_command_result(
 
 fn run_native(command: NativeCommand, as_json: bool) -> Result<()> {
     match command {
+        #[cfg(windows)]
+        NativeCommand::KernelInfo { dbgeng_dir } => {
+            let dir = dbgeng_dir
+                .or_else(|| {
+                    dbgatlas_service::ServiceCapabilities::from_runtime_config(&Default::default())
+                        .dbgeng_dirs
+                        .into_iter()
+                        .next()
+                })
+                .context("no DbgEng runtime found; supply --dbgeng-dir")?;
+            let description = dbgatlas_dbgeng::local_kernel_info(&dir)?;
+            if as_json {
+                print_json(
+                    json!({"target": "local_kernel", "command": "vertarget", "output": description}),
+                )?;
+            } else {
+                print!("{description}");
+            }
+        }
         NativeCommand::Version => {
             let version = dbgatlas_dbgeng::native_version()?;
             if as_json {

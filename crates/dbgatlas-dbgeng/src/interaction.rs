@@ -55,6 +55,32 @@ impl Drop for NativeControl {
 }
 
 impl InterruptHandle {
+    /// Check callbacks for one KDNET run without contacting the engine.
+    pub fn kdnet_close_ready(
+        &self,
+        epoch: u64,
+        breakpoint_revision: u64,
+    ) -> Result<bool, DbgEngError> {
+        #[cfg(windows)]
+        {
+            let mut ready = 0;
+            status_to_result(unsafe {
+                dbgatlas_dbgeng_sys::da_dbgeng_control_kdnet_close_ready(
+                    self.inner.0,
+                    epoch,
+                    breakpoint_revision,
+                    &mut ready,
+                )
+            })?;
+            Ok(ready != 0)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (epoch, breakpoint_revision);
+            Err(DbgEngError::UnsupportedPlatform)
+        }
+    }
+
     /// Returns the raw SetInterrupt HRESULT. Stale epochs are rejected before touching
     /// the engine. S_OK only confirms delivery; E_PENDING on EXIT may require retry.
     pub fn interrupt(&self, epoch: u64, kind: InterruptKind) -> Result<i32, DbgEngError> {
@@ -197,6 +223,46 @@ impl DbgEngSession {
             Err(DbgEngError::UnsupportedPlatform)
         }
     }
+    /// Timestamp of a target stop reported by this activity.
+    pub fn activity_observed_stop(&self, epoch: u64) -> Result<Option<u64>, DbgEngError> {
+        #[cfg(windows)]
+        {
+            let mut observed_stop = 0;
+            status_to_result(unsafe {
+                dbgatlas_dbgeng_sys::da_dbgeng_session_activity_observed_stop(
+                    self.handle,
+                    epoch,
+                    &mut observed_stop,
+                )
+            })?;
+            Ok((observed_stop != 0).then_some(observed_stop))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = epoch;
+            Err(DbgEngError::UnsupportedPlatform)
+        }
+    }
+
+    /// Return the breakpoint revision if the owner sees no enabled breakpoints.
+    pub fn clear_breakpoint_revision(&self) -> Result<Option<u64>, DbgEngError> {
+        #[cfg(windows)]
+        {
+            let mut enabled = 0;
+            let mut revision = 0;
+            status_to_result(unsafe {
+                dbgatlas_dbgeng_sys::da_dbgeng_session_has_enabled_breakpoints(
+                    self.handle,
+                    &mut enabled,
+                    &mut revision,
+                )
+            })?;
+            Ok((enabled == 0).then_some(revision))
+        }
+        #[cfg(not(windows))]
+        Err(DbgEngError::UnsupportedPlatform)
+    }
+
     /// Blocking owner-thread event pump. Deliberately has no timeout parameter.
     pub fn wait_event(&self, epoch: u64) -> Result<i32, DbgEngError> {
         #[cfg(windows)]

@@ -777,7 +777,7 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_abi_version(DA_DbgEngVersion* out) {
         out->struct_size = sizeof(DA_DbgEngVersion);
         out->flags = 0;
         out->abi_major = 0;
-        out->abi_minor = 8;
+        out->abi_minor = 10;
         out->abi_patch = 0;
         g_last_error.clear();
         return DA_DBGENG_OK;
@@ -794,6 +794,39 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_load_runtime(const char* dbgeng_dir_utf8) {
         if (status == DA_DBGENG_OK) {
             g_last_error.clear();
         }
+        return status;
+#endif
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_local_kernel_info(const char* dbgeng_dir_utf8, DA_DbgEngTextView* out) {
+    return guard([&]() -> int32_t {
+        if (out == nullptr) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "out text view is null");
+        clear_text_view(out);
+#ifndef _WIN32
+        (void)dbgeng_dir_utf8;
+        return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng is only available on Windows");
+#else
+        if (!dbgeng_dir_utf8 || !std::filesystem::path(utf8_to_wide(dbgeng_dir_utf8)).is_absolute()) {
+            return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "an absolute DbgEng runtime directory is required");
+        }
+        int32_t status = ensure_dbgeng_runtime_loaded(dbgeng_dir_utf8);
+        if (status != DA_DBGENG_OK) return status;
+        std::unique_ptr<DbgEngSession> session;
+        status = create_session(session);
+        if (status != DA_DBGENG_OK) return status;
+        HRESULT hr = session->client->AttachKernel(DEBUG_ATTACH_LOCAL_KERNEL, nullptr);
+        if (hr != S_OK) return fail_hr("IDebugClient::AttachKernel(local)", hr);
+        status = wait_for_initial_event(*session, "IDebugControl::WaitForEvent(local kernel)");
+        if (status != DA_DBGENG_OK) return status;
+        ULONG debug_class = 0, qualifier = 0;
+        hr = session->control->GetDebuggeeType(&debug_class, &qualifier);
+        if (hr != S_OK) return fail_hr("IDebugControl::GetDebuggeeType", hr);
+        if (debug_class != DEBUG_CLASS_KERNEL || qualifier != DEBUG_KERNEL_LOCAL) {
+            return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng did not identify a live local kernel");
+        }
+        status = execute_command(*session, "vertarget", out);
+        if (status == DA_DBGENG_OK) g_last_error.clear();
         return status;
 #endif
     });
@@ -1434,6 +1467,77 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_end_activity(
     });
 }
 
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_activity_observed_stop(
+    DA_DbgEngSessionHandle* handle, uint64_t epoch, uint64_t* observed_at_ms) {
+    return guard([&]() -> int32_t {
+        if (!handle || !epoch || !observed_at_ms) {
+            return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "invalid activity observation arguments");
+        }
+#ifdef _WIN32
+        auto shared = session_from_handle(handle)->interaction;
+        if (!shared) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "interaction not configured");
+        *observed_at_ms = 0;
+        if (shared->stop_epoch.load() == epoch && shared->wait_timeout_epoch.load() != epoch) {
+            *observed_at_ms = shared->stop_observed_at_ms.load();
+        }
+        return DA_DBGENG_OK;
+#else
+        return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng is only available on Windows");
+#endif
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_session_has_enabled_breakpoints(
+    DA_DbgEngSessionHandle* handle, uint32_t* enabled, uint64_t* revision) {
+    return guard([&]() -> int32_t {
+        if (!handle || !enabled || !revision) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "invalid breakpoint query arguments");
+#ifdef _WIN32
+        auto& session = *session_from_handle(handle);
+        auto shared = session.interaction;
+        if (!session.kdnet || !shared) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "KDNET interaction not configured");
+        *revision = shared->breakpoint_revision.load();
+        ULONG count = 0;
+        HRESULT hr = session.control->GetNumberBreakpoints(&count);
+        if (hr != S_OK) return fail_hr("IDebugControl::GetNumberBreakpoints", hr);
+        *enabled = 0;
+        for (ULONG index = 0; index < count; ++index) {
+            DEBUG_BREAKPOINT_PARAMETERS parameters{};
+            hr = session.control->GetBreakpointParameters(1, nullptr, index, &parameters);
+            if (hr != S_OK) return fail_hr("IDebugControl::GetBreakpointParameters", hr);
+            if (parameters.Id == DEBUG_ANY_ID) {
+                return fail(DA_DBGENG_ERR_INTERNAL, "breakpoint parameters unavailable");
+            }
+            if (parameters.Flags & DEBUG_BREAKPOINT_ENABLED) {
+                *enabled = 1;
+                break;
+            }
+        }
+        return DA_DBGENG_OK;
+#else
+        return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng is only available on Windows");
+#endif
+    });
+}
+
+DA_DBGENG_EXPORT int32_t da_dbgeng_control_kdnet_close_ready(
+    DA_DbgEngControlHandle* handle, uint64_t epoch, uint64_t breakpoint_revision, uint32_t* ready) {
+    return guard([&]() -> int32_t {
+        if (!handle || !ready) return fail(DA_DBGENG_ERR_INVALID_ARGUMENT, "invalid KDNET close arguments");
+#ifdef _WIN32
+        auto& state = *reinterpret_cast<InteractionHandle*>(handle)->state;
+        std::lock_guard lock(state.control_mutex);
+        *ready = state.activity == 2 && state.epoch == epoch && !state.submitted &&
+                 state.running_epoch.load() == epoch && state.stop_epoch.load() != epoch &&
+                 state.wait_timeout_epoch.load() != epoch &&
+                 state.wait_returned_epoch.load() != epoch &&
+                 state.breakpoint_revision.load() == breakpoint_revision;
+        return DA_DBGENG_OK;
+#else
+        return fail(DA_DBGENG_ERR_INTERNAL, "DbgEng is only available on Windows");
+#endif
+    });
+}
+
 DA_DBGENG_EXPORT int32_t da_dbgeng_session_wait_event(
     DA_DbgEngSessionHandle* handle, uint64_t epoch, int32_t* native_hr) {
     return guard([&]() -> int32_t {
@@ -1450,6 +1554,7 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_wait_event(
         }
         // EXIT can race entry. Control caller retries E_PENDING for the same epoch.
         *native_hr = exit_requested ? E_PENDING : session.control->WaitForEvent(0, INFINITE);
+        shared->wait_returned_epoch.store(epoch);
         { std::lock_guard lock(shared->control_mutex); shared->native_hresult = *native_hr; }
         return DA_DBGENG_OK;
 #else

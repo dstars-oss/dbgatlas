@@ -43,6 +43,13 @@ management_enabled = true
 3. 用返回的会话 ID 执行 `dbgatlas session exec <会话ID> "r rip"`。本轮支持 `r`（寄存器）、`r rip`（x64 指令指针）、`k`（栈）、`lm`（模块）和 `~`（线程）。等待到期后用原执行 ID 调用 `execution.get` 和 `execution.read`。每次诊断最多回传 256 KiB UTF-8 输出，超过限制时返回输出缺口。
 4. 调用 `session.close` 释放节点 worker。已确认的诊断输出可按原执行 ID 分页读取。空的 inputs 目录会随卸载移除，操作员放入的 Dump 会保留。
 
+### 在已注册节点上调试 Windows 用户态
+
+1. 新装节点时，在解压目录以管理员身份运行 `dbgatlas.exe node install --native-debug`。上线后，管理页显示“支持用户态调试”，`environment.list` 返回 `debug.user_mode.v1`。启用后，配对的控制端可以在节点上以 `LocalService` 权限运行 DbgEng 原生命令并控制进程。
+2. 打开会话时传入节点的 `environment_id`。离线 Dump 使用 inputs 下的文件名，实时附加使用节点 PID，启动进程使用节点上的绝对可执行文件路径。需要断点、单步或中断时，附加模式选 `invasive`。调试器访问目标和符号文件受节点服务账户权限约束。
+3. 用 `session.exec` 执行命令，用 `session.get` 查看现场。运行中的目标用 `session.interrupt` 暂停，正在执行的命令用 `execution.cancel` 请求取消。等待到期或连接恢复后，按原执行 ID 查询结果。每次执行最多回传 256 KiB UTF-8 输出。
+4. 用 `session.close` 正常分离。已确认的执行结果及输出保留在控制端工作区。
+
 ### 工作区与调试记录
 
 1. 从已登记项目下拉框选择项目，或输入标准项目根目录。页面默认打开最近活动项目，并支持通过 URL 直接定位。

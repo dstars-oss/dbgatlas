@@ -16,6 +16,7 @@ impl ServiceHost {
             capabilities: ServiceCapabilities::from_runtime_config(&RuntimeConfig::default()),
             executions: Arc::new(execution::Coordinator::default()),
             execution_scope: None,
+            node_scratch: None,
             #[cfg(test)]
             ttd_runner: Arc::new(ProcessTtdRecorderRunner),
             #[cfg(test)]

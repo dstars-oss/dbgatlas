@@ -188,7 +188,7 @@ impl Gateway {
         }
     }
 
-    pub(super) fn active_dump_node(&self, id: &str) -> Option<uuid::Uuid> {
+    pub(super) fn active_debug_node(&self, id: &str) -> Option<(uuid::Uuid, bool)> {
         self.lock().ok()?.listener.as_ref()?.heartbeats.get(id)?;
         self.dumps.active(id)
     }
@@ -212,16 +212,19 @@ impl Gateway {
                 .as_ref()
                 .and_then(|l| l.heartbeats.get(node["environment_id"].as_str()?));
             node["online"] = json!(last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)));
-            node["capabilities"] = if node["online"] == true
-                && self
+            let mut capabilities = vec!["heartbeat"];
+            if node["online"] == true {
+                if let Some((_, native)) = self
                     .dumps
                     .active(node["environment_id"].as_str().unwrap_or(""))
-                    .is_some()
-            {
-                json!(["heartbeat", crate::dump_protocol::CAPABILITY])
-            } else {
-                json!(["heartbeat"])
-            };
+                {
+                    capabilities.push(crate::dump_protocol::CAPABILITY);
+                    if native {
+                        capabilities.push(crate::dump_protocol::NATIVE_CAPABILITY);
+                    }
+                }
+            }
+            node["capabilities"] = json!(capabilities);
         }
         Ok(
             json!({"bind":state.listener.as_ref().map(|l| l.config.bind),"error":state.error,"environments":nodes}),
@@ -437,7 +440,7 @@ impl Gateway {
         );
         let request = rpc_http::read_http_request_bounded(
             &mut stream,
-            crate::dump_protocol::MAX_OUTPUT * 6 + 4096,
+            crate::dump_protocol::MAX_NODE_MESSAGE,
         )?;
         if request.method == "GET" && request.path.starts_with("/node-package/") {
             match self.package(&request.path) {
@@ -451,6 +454,13 @@ impl Gateway {
             }
         } else if request.method == "POST" && request.path == "/v1/dumps" {
             let poll: crate::dump_protocol::Poll = serde_json::from_slice(&request.body)?;
+            if poll.observations.len() > crate::dump_protocol::MAX_SESSIONS
+                || poll.accepted.len() > 128
+            {
+                return Err(invalid(
+                    "node poll exceeds observation or acknowledgement limits",
+                ));
+            }
             let authenticated = self.authenticate(history, peer, &poll.identity)?;
             // Serialize revocation/disable with selection of work for this connection.
             let state = self.lock()?;

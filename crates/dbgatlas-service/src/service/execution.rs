@@ -112,6 +112,16 @@ impl ServiceHost {
         params: Option<Value>,
         compatibility: bool,
     ) -> Result<Value, ServiceError> {
+        self.submit_execution_scoped(method, params, compatibility, None)
+    }
+
+    pub(super) fn submit_execution_scoped(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        compatibility: bool,
+        scope: Option<Scope>,
+    ) -> Result<Value, ServiceError> {
         let mut params = params.unwrap_or_else(|| json!({}));
         let wait_ms = wait_budget(&params, DEFAULT_WAIT_MS)?;
         let action = action_name(method).to_string();
@@ -134,10 +144,11 @@ impl ServiceHost {
                 let id = params["environment_id"]
                     .as_str()
                     .ok_or_else(|| ServiceError::Rpc("invalid environment_id".into()))?;
-                if self.node_gateway.active_dump_node(id).is_none() {
-                    return Err(ServiceError::Rpc("remote dump node unavailable".into()));
-                }
-                super::dump_session::action(&legacy, &params)?;
+                let (_, native) = self
+                    .node_gateway
+                    .active_debug_node(id)
+                    .ok_or_else(|| ServiceError::Rpc("remote debug node unavailable".into()))?;
+                super::dump_session::action(&legacy, &params, native)?;
             }
             self.resolve_input_artifact(&mut params)?;
             parse_debug_session_create_params(Some(params.clone()))?
@@ -158,7 +169,10 @@ impl ServiceHost {
             None
         };
         let sid = if legacy == "debug.session.create" {
-            next_session_ref()
+            scope
+                .as_ref()
+                .map(|scope| scope.session_id.clone())
+                .unwrap_or_else(next_session_ref)
         } else if let Some(id) = &related {
             self.lock_state()?
                 .operations
@@ -173,6 +187,11 @@ impl ServiceHost {
                     .ok_or_else(|| ServiceError::Rpc("session_id is required".into()))?,
             )?
         };
+        if scope.as_ref().is_some_and(|scope| scope.session_id != sid) {
+            return Err(ServiceError::Rpc(
+                "node execution conflicts with its session binding".into(),
+            ));
+        }
         if let Some(instance) = params.get("expected_service_instance") {
             if instance.as_str() != Some(&self.service_instance) {
                 return Err(ServiceError::Rpc(
@@ -233,8 +252,13 @@ impl ServiceHost {
         if action == "session.close" {
             if let Some(id) = registry.closing.get(sid.id.as_str()) {
                 let job = registry.jobs[id.id.as_str()].clone();
-                drop(registry);
-                return self.wait_execution_response(job, wait_ms, compatibility);
+                if scope.is_none() {
+                    drop(registry);
+                    return self.wait_execution_response(job, wait_ms, compatibility);
+                }
+                if !job.state.lock().unwrap().finished {
+                    return Err(ServiceError::SessionBusy(format!("session_closing: {sid}")));
+                }
             }
         }
         let control = matches!(
@@ -255,6 +279,7 @@ impl ServiceHost {
         let remote = summary
             .as_ref()
             .is_some_and(|s| s.backend_environment.id != "local");
+        let remote_native = summary.as_ref().is_some_and(super::dump_session::is_native);
         if summary.as_ref().is_some_and(|s| {
             params
                 .get("environment_id")
@@ -265,7 +290,7 @@ impl ServiceHost {
             ));
         }
         if remote {
-            super::dump_session::action(&legacy, &params)?;
+            super::dump_session::action(&legacy, &params, remote_native)?;
         }
         if !control && legacy != "debug.session.create" {
             if registry.closing.contains_key(sid.id.as_str()) {
@@ -307,7 +332,12 @@ impl ServiceHost {
         {
             return Err(ServiceError::Rpc("too many active executions".into()));
         }
-        let id = next_operation_ref();
+        let id = scope
+            .map(|scope| scope.operation_id)
+            .unwrap_or_else(next_operation_ref);
+        if registry.jobs.contains_key(id.id.as_str()) {
+            return Err(ServiceError::Rpc("duplicate node execution".into()));
+        }
         let workspace = if legacy == "debug.session.create" {
             let p = parse_debug_session_create_params(Some(params.clone()))?;
             self.ensure_project_workspace(&p.project_root)?
@@ -390,7 +420,9 @@ impl ServiceHost {
                         op.status = OperationStatus::Running;
                     }
                     if let Some(previous) = predecessor {
-                        if task.action == "session.close" || previous.action == "session.open" {
+                        if (task.action == "session.close" && !remote_native)
+                            || previous.action == "session.open"
+                        {
                             host.await_predecessor(&previous, task.action == "session.close")?;
                         }
                     }
@@ -453,6 +485,21 @@ impl ServiceHost {
                 .wait_timeout(state, Duration::from_millis(50))
                 .unwrap();
         }
+    }
+
+    pub(super) fn await_remote_predecessor(&self, sid: &SessionRef) -> Result<(), ServiceError> {
+        let previous = {
+            let registry = self.executions.registry.lock().unwrap();
+            registry
+                .busy
+                .get(sid.id.as_str())
+                .and_then(|id| registry.jobs.get(id.id.as_str()))
+                .cloned()
+        };
+        if let Some(previous) = previous {
+            self.await_predecessor(&previous, false)?;
+        }
+        Ok(())
     }
 
     fn run_execution_action(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
@@ -592,8 +639,10 @@ impl ServiceHost {
                         .summaries
                         .get(job.scope.session_id.id.as_str())
                         .is_some_and(|session| {
-                            session.target.kind == "kernel"
-                                && session.lifecycle == dbgatlas_model::SessionLifecycle::Active
+                            (session.target.kind == "kernel"
+                                && session.lifecycle == dbgatlas_model::SessionLifecycle::Active)
+                                || (super::dump_session::is_native(session)
+                                    && !session.cleanup.complete)
                         })
                 })
             {
@@ -839,7 +888,13 @@ impl ServiceHost {
         loop {
             let value = match self.execution_value(&id) {
                 Err(ServiceError::OperationNotFound(_)) => {
-                    return Ok(super::dump_receipt::Archived::find(&self.history, &id)?.value());
+                    return match super::dump_receipt::Archived::find(&self.history, &id) {
+                        Ok(receipt) => Ok(receipt.value()),
+                        Err(ServiceError::OperationNotFound(_)) => {
+                            self.historical_node_execution(&id)
+                        }
+                        Err(error) => Err(error),
+                    };
                 }
                 other => other?,
             };
@@ -868,6 +923,28 @@ impl ServiceHost {
         }
     }
 
+    fn historical_node_execution(&self, id: &OperationRef) -> Result<Value, ServiceError> {
+        let record = self
+            .history
+            .remote_execution(id)?
+            .ok_or_else(|| ServiceError::OperationNotFound(id.to_string()))?;
+        let (status, summary) = if terminal(&record.status) {
+            (record.status, record.summary)
+        } else {
+            (
+                OperationStatus::Unknown,
+                "controller ended before the node outcome was confirmed".into(),
+            )
+        };
+        Ok(json!({
+            "execution_id": id, "session_id": record.details.session_id,
+            "action": action_name(&record.capability), "historical": true, "finalized": true,
+            "input": record.details.input, "status": status, "summary": summary,
+            "sequence": record.details.update_seq, "output_complete": false,
+            "output_error": "no archived node receipt", "created_at": record.created_at,
+        }))
+    }
+
     pub(super) fn observed_session(&self, sid: &SessionRef) -> Result<Value, ServiceError> {
         let mut value = self.session_get(Some(json!({"session_id":sid})))?;
         let mut registry = self.executions.registry.lock().unwrap();
@@ -878,8 +955,13 @@ impl ServiceHost {
         }
         engine["run_epoch"] = engine["epoch"].take();
         engine["source"] = json!("backend_observation");
-        engine["observed_at"] = value["target_state"]["observed_at"].clone();
-        if value["connection"] != "connected" {
+        if engine["observed_at"].is_null() {
+            engine["observed_at"] = value["target_state"]["observed_at"].clone();
+        }
+        let active_kernel_worker = value["target"]["kind"] == "kernel"
+            && value["lifecycle"] == "active"
+            && value["worker"].is_object();
+        if value["connection"] != "connected" && !active_kernel_worker {
             engine["state"] = json!("unavailable");
         }
         value["engine"] = engine;

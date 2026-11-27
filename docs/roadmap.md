@@ -10,7 +10,7 @@
 | Management UI | Separate loopback listener (default 7332), read-only workspace/session/operation views and bounded Artifact text reads; embedded assets | [management.rs](../crates/dbgatlas-service/src/service/management.rs), [UI scope](management-ui.md) |
 | API inventory | One method registry supplies RPC routes and MCP tools | [method_registry.rs](../crates/dbgatlas-service/src/method_registry.rs) |
 | Sessions and executions | Service-owned accepted tasks, finite waits, same-instance deduplication, canonical session.* / execution.* with legacy aliases | [execution.rs](../crates/dbgatlas-service/src/service/execution.rs) |
-| Debug execution | Per-session engine owner, separate loopback TCP connections for JSONL v9 commands/events, control, and worker lifetime; peer PID checks at startup, epoch-checked interrupt/cancel, file/launch targets and explicit invasive/noninvasive attach | [worker transport model](worker-model.md), [host_debug.rs](../crates/dbgatlas-service/src/service/host_debug.rs) |
+| Debug execution | Per-session engine owner, separate loopback TCP connections for JSONL v10 commands/events, control, and worker lifetime; peer PID checks at startup, epoch-checked interrupt/cancel, file/launch targets and explicit invasive/noninvasive attach | [worker transport model](worker-model.md), [host_debug.rs](../crates/dbgatlas-service/src/service/host_debug.rs) |
 | Command output | Raw command previews, live/final UTF-8 cursor reads and separate session streams; full files retain session/execution producer attribution | [output_read.rs](../crates/dbgatlas-service/src/service/output_read.rs) |
 | ETW | Dedicated recording worker owns NativeEtwController, native session and real-time consumer; service owns admission and final artifact registration | [host_recording.rs](../crates/dbgatlas-service/src/service/host_recording.rs) |
 | TTD recording | Dedicated worker runs identity helpers, recorder and stop tools; helper ownership handshake and Job protect process cleanup | [recording_support.rs](../crates/dbgatlas-service/src/service/recording_support.rs) |
@@ -20,7 +20,11 @@
 
 ## Implemented lifecycle boundaries
 
-For two-host KDNET on Windows, `session.open` starts a dedicated DbgEng worker on the debugger host. The installed MCP service connected to NT10, interrupted it, read the processor and kernel stack, resumed it and retrieved archived output after closing the session. See the [NT10 validation](iteration-7-kernel-validation.md).
+On Windows, `dbgatlas native kernel-info` reads `vertarget` from the running local kernel and releases the debugger. For two-host KDNET, `session.open` starts a dedicated DbgEng worker on the debugger host. The installed MCP service connected to NT10, interrupted it, read the processor and kernel stack, resumed it and retrieved archived output after closing the session. See the [NT10 validation](iteration-7-kernel-validation.md).
+
+KDNET reports the connection and current target state as unknown after 10 seconds without a fresh target observation. The session retains the last confirmed state and observation time, and its worker can still receive debugger events or an explicit interrupt.
+
+Normal KDNET close requires a recent running observation and worker confirmation that the current run began without enabled breakpoints and the breakpoint revision still matches. If close is refused for enabled breakpoints, interrupt the target, clear them with `bc`, then resume with `g` before closing.
 
 - Active sessions have one dedicated worker instance. No pools, reuse, transparent restart or migration.
 - Controller, worker and target environment fields are separate. `local` is the default alias; unknown boot identity stays null and service_instance remains distinct.
@@ -47,7 +51,7 @@ Management and `history.query` discover workspaces from the service catalog. His
 
 ## Validation evidence
 
-Windows nodes enroll through a single-use installation package issued by the local management page. The installed Windows service connects outbound over TLS. The controller persists registered environments in SQLite and exposes heartbeat status through `environment.list`. Nodes advertising `dump.diagnostics.v1` run a dedicated local worker per provisioned Windows minidump. The controller accepts the same session, execution and output APIs, archives acknowledged receipts and retrieves diagnostic output after reconnection. Remote live attach, launch, unrestricted native commands, ETW and TTD remain outside this implemented capability. See [node enrollment validation](iteration-6-node-validation.md).
+Windows nodes enroll through a single-use installation package issued by the local management page. The installed Windows service connects outbound over TLS. The controller persists registered environments in SQLite and exposes heartbeat status through `environment.list`. A node installed with `--native-debug` advertises `debug.user_mode.v1` and runs the existing user-mode execution coordinator for a provisioned minidump, launch or attach. It accepts cancellation and interruption while work is active and retains receipts until the controller archives them. Default nodes offer the five commands in `dump.diagnostics.v1`. Remote ETW and TTD remain planned. See [node enrollment validation](iteration-6-node-validation.md), [user-mode validation](iteration-7-user-mode-validation.md) and [node setup](management-ui.md#在已注册节点上调试-windows-用户态).
 
 - [Iteration 1 validation](iteration-1-validation.md): local release/install and representative debug/ETW smoke results, with explicit untested paths.
 - [HTTP authentication removal](http-auth-removal-validation.md): local entry-point and installed-service checks.

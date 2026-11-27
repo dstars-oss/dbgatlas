@@ -80,7 +80,7 @@ impl std::fmt::Display for DebugStartFailure {
 pub(super) fn debug_start_failure_message(
     code: String,
     message: String,
-    worker_identity: DebugWorkerIdentity,
+    worker_identity: Option<DebugWorkerIdentity>,
 ) -> DebugStartFailure {
     DebugStartFailure {
         code,
@@ -115,9 +115,9 @@ pub(super) fn debug_worker_identity_label(identity: Option<&WorkerIdentity>) -> 
 
 pub(super) fn add_debug_access_denied_hint(
     message: String,
-    worker_identity: DebugWorkerIdentity,
+    worker_identity: Option<DebugWorkerIdentity>,
 ) -> String {
-    if worker_identity == DebugWorkerIdentity::Default && is_access_denied_message(&message) {
+    if worker_identity == Some(DebugWorkerIdentity::Default) && is_access_denied_message(&message) {
         format!(
             "{message}; recommended_retry_worker_identity=active_interactive_user; if this is an installed service using the default LocalSystem debug worker, retry debug.session.create with worker_identity:\"active_interactive_user\" for user-session dump files, TTD replay, or live launch"
         )

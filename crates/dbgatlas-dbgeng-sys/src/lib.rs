@@ -119,6 +119,22 @@ unsafe extern "C" {
         epoch: u64,
         native_hresult: *mut i32,
     ) -> i32;
+    pub fn da_dbgeng_session_activity_observed_stop(
+        handle: *mut DA_DbgEngSessionHandle,
+        epoch: u64,
+        observed_at_ms: *mut u64,
+    ) -> i32;
+    pub fn da_dbgeng_session_has_enabled_breakpoints(
+        handle: *mut DA_DbgEngSessionHandle,
+        enabled: *mut u32,
+        revision: *mut u64,
+    ) -> i32;
+    pub fn da_dbgeng_control_kdnet_close_ready(
+        handle: *mut DA_DbgEngControlHandle,
+        epoch: u64,
+        breakpoint_revision: u64,
+        ready: *mut u32,
+    ) -> i32;
     pub fn da_dbgeng_session_wait_event(
         handle: *mut DA_DbgEngSessionHandle,
         epoch: u64,
@@ -132,6 +148,10 @@ unsafe extern "C" {
     pub fn da_dbgeng_session_detach(handle: *mut DA_DbgEngSessionHandle) -> i32;
     pub fn da_dbgeng_abi_version(out: *mut DA_DbgEngVersion) -> i32;
     pub fn da_dbgeng_load_runtime(dbgeng_dir_utf8: *const c_char) -> i32;
+    pub fn da_dbgeng_local_kernel_info(
+        dbgeng_dir_utf8: *const c_char,
+        out: *mut DA_DbgEngTextView,
+    ) -> i32;
     pub fn da_dbgeng_session_open_kdnet(
         port: u16,
         key: *const c_char,
@@ -194,4 +214,15 @@ unsafe extern "C" {
         out: *mut DA_DbgEngTextView,
     ) -> i32;
     pub fn da_dbgeng_session_close(handle: *mut DA_DbgEngSessionHandle) -> i32;
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn local_kernel_info_requires_an_absolute_runtime_directory() {
+    for directory in [std::ptr::null(), c".".as_ptr()] {
+        let mut view = DA_DbgEngTextView::default();
+        let status = unsafe { da_dbgeng_local_kernel_info(directory, &mut view) };
+        assert_eq!(status, DA_DBGENG_ERR_INVALID_ARGUMENT);
+        assert!(view.owner.is_null());
+    }
 }

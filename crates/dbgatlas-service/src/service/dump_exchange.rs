@@ -1,6 +1,6 @@
-//! One outstanding delivery per node. HTTP retries carry the same execution id.
+//! Node work delivery and durable result acknowledgement, keyed by execution ID.
 use super::*;
-use crate::dump_protocol::{Delivery, Outcome, Poll, Request};
+use crate::dump_protocol::{Delivery, Observation, Outcome, Poll, Request};
 use std::{collections::VecDeque, sync::mpsc};
 use uuid::Uuid;
 
@@ -8,11 +8,17 @@ struct Pending {
     request: Request,
     result: mpsc::Sender<Outcome>,
     delivered: bool,
+    accepted: bool,
+    last_active: Instant,
+    archive_blocked: bool,
     workspace: Workspace,
 }
 struct Node {
     instance: Uuid,
     seen: Instant,
+    native: bool,
+    ready: bool,
+    observations: Vec<Observation>,
     pending: VecDeque<Pending>,
 }
 pub(super) struct Exchange {
@@ -28,13 +34,29 @@ impl Default for Exchange {
     }
 }
 impl Exchange {
-    pub(super) fn active(&self, id: &str) -> Option<Uuid> {
+    pub(super) fn active(&self, id: &str) -> Option<(Uuid, bool)> {
         self.nodes
             .lock()
             .unwrap()
             .get(id)
-            .filter(|n| n.seen.elapsed() < Duration::from_secs(30))
-            .map(|n| n.instance)
+            .filter(|n| n.ready && n.seen.elapsed() < Duration::from_secs(30))
+            .map(|n| (n.instance, n.native))
+    }
+    pub(super) fn observation(
+        &self,
+        id: &str,
+        instance: Uuid,
+        sid: &SessionRef,
+    ) -> Option<Observation> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|node| node.instance == instance && node.native)?
+            .observations
+            .iter()
+            .find(|item| item.session_id == *sid)
+            .cloned()
     }
     pub(super) fn retire(&self, id: &str) {
         if let Some(node) = self.nodes.lock().unwrap().remove(id) {
@@ -61,9 +83,12 @@ impl Exchange {
             .or_insert_with(|| Node {
                 instance: p.instance,
                 seen: Instant::now(),
+                native: p.native,
+                ready: false,
+                observations: Vec::new(),
                 pending: VecDeque::new(),
             });
-        if node.instance != p.instance {
+        if node.instance != p.instance || node.native != p.native {
             for old in node.pending.drain(..) {
                 let outcome = if old.delivered {
                     Outcome::Unknown {
@@ -77,32 +102,58 @@ impl Exchange {
                 let _ = old.result.send(outcome);
             }
             node.instance = p.instance;
+            node.native = p.native;
+            node.observations.clear();
         }
         node.seen = Instant::now();
         let mut reply = Delivery {
             controller: self.controller,
             acknowledged: None,
             request: None,
+            deferred_receipt: None,
         };
         if p.controller != Some(self.controller) {
+            node.ready = false;
             return Ok(reply);
         }
+        node.ready = true;
+        if node.native {
+            node.observations = p.observations;
+            for job in &mut node.pending {
+                if job.delivered && p.accepted.contains(&job.request.execution_id) {
+                    job.accepted = true;
+                    if !job.archive_blocked {
+                        job.last_active = node.seen;
+                    }
+                }
+            }
+        }
         if let Some(receipt) = p.receipt {
-            if node.pending.front().is_some_and(|j| {
+            if let Some(index) = node.pending.iter().position(|j| {
                 j.delivered
                     && j.request.execution_id == receipt.execution_id
                     && j.request.session_id == receipt.session_id
             }) {
                 // Publish the receipt durably before acknowledging it or releasing the waiter.
                 // A lost reply or a failed disk write is retried without executing again.
-                let job = node.pending.front().unwrap();
-                super::dump_receipt::archive(&job.workspace, &receipt)?;
-                let job = node.pending.pop_front().unwrap();
-                let _ = job.result.send(receipt.outcome);
+                let job = &mut node.pending[index];
+                match super::dump_receipt::archive(&job.workspace, &receipt) {
+                    Ok(()) => {
+                        let job = node.pending.remove(index).unwrap();
+                        let _ = job.result.send(receipt.outcome);
+                    }
+                    Err(_) if node.native => {
+                        job.archive_blocked = true;
+                        reply.deferred_receipt = Some(receipt.execution_id.clone());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            reply.acknowledged = Some(receipt.execution_id);
+            if reply.deferred_receipt.is_none() {
+                reply.acknowledged = Some(receipt.execution_id);
+            }
         }
-        if let Some(job) = node.pending.front_mut() {
+        if let Some(job) = node.pending.iter_mut().find(|j| !j.accepted) {
             job.delivered = true;
             reply.request = Some(job.request.clone())
         }
@@ -119,45 +170,62 @@ impl Exchange {
         let execution_id = request.execution_id.clone();
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let Some(node) = nodes.get_mut(id).filter(|n| n.instance == instance) else {
+            let Some(node) = nodes
+                .get_mut(id)
+                .filter(|n| n.instance == instance && n.native == request.action.is_native())
+            else {
                 return Outcome::Failed {
-                    message: "node instance changed; reopen the dump".into(),
+                    message: "node instance or debug capability changed; reopen the session".into(),
                 };
             };
             node.pending.push_back(Pending {
                 request,
                 result: tx,
                 delivered: false,
+                accepted: false,
+                last_active: Instant::now(),
+                archive_blocked: false,
                 workspace,
             });
         }
-        match rx.recv_timeout(crate::dump_protocol::RECONCILE_WINDOW) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                let mut nodes = self.nodes.lock().unwrap();
-                if let Some(node) = nodes.get_mut(id) {
-                    if let Some(pos) = node
-                        .pending
-                        .iter()
-                        .position(|j| j.request.execution_id == execution_id)
-                    {
-                        let job = node.pending.remove(pos).unwrap();
-                        return if job.delivered {
-                            Outcome::Unknown {
-                                message: "receipt reconciliation window expired after delivery"
-                                    .into(),
+        let window = crate::dump_protocol::RECONCILE_WINDOW;
+        let mut wait = window;
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(outcome) => return outcome,
+                Err(_) => {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get_mut(id) {
+                        if let Some(pos) = node
+                            .pending
+                            .iter()
+                            .position(|j| j.request.execution_id == execution_id)
+                        {
+                            if let Some(remaining) = window
+                                .checked_sub(node.pending[pos].last_active.elapsed())
+                                .filter(|time| !time.is_zero())
+                            {
+                                wait = remaining;
+                                continue;
                             }
-                        } else {
-                            Outcome::Failed {
-                                message: "node unavailable before delivery".into(),
-                            }
-                        };
+                            let job = node.pending.remove(pos).unwrap();
+                            return if job.delivered {
+                                Outcome::Unknown {
+                                    message: "receipt reconciliation window expired after delivery"
+                                        .into(),
+                                }
+                            } else {
+                                Outcome::Failed {
+                                    message: "node unavailable before delivery".into(),
+                                }
+                            };
+                        }
                     }
+                    drop(nodes);
+                    return rx.try_recv().unwrap_or_else(|_| Outcome::Unknown {
+                        message: "node exchange ended after delivery".into(),
+                    });
                 }
-                drop(nodes);
-                rx.try_recv().unwrap_or_else(|_| Outcome::Unknown {
-                    message: "node exchange ended after delivery".into(),
-                })
             }
         }
     }
@@ -180,6 +248,9 @@ mod tests {
                 version: "test".into(),
             },
             receipt,
+            native: false,
+            accepted: vec![],
+            observations: vec![],
         }
     }
     #[test]
@@ -279,6 +350,9 @@ mod tests {
                     request,
                     result: tx,
                     delivered,
+                    accepted: false,
+                    last_active: Instant::now(),
+                    archive_blocked: false,
                     workspace: workspace.clone(),
                 });
         }
@@ -291,5 +365,94 @@ mod tests {
         );
         assert!(matches!(ar.recv().unwrap(), Outcome::Unknown { .. }));
         assert!(matches!(br.recv().unwrap(), Outcome::Failed { .. }));
+    }
+
+    #[test]
+    fn native_receipt_failure_does_not_block_other_deliveries() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = HistoryStore::new(root.path().join("history.sqlite3"))
+            .init_workspace(root.path().join("case"), Default::default())
+            .unwrap();
+        let exchange = Exchange::default();
+        let instance = Uuid::new_v4();
+        let poll_native = |receipt, accepted| {
+            let mut poll = poll(exchange.controller, instance, receipt);
+            poll.native = true;
+            poll.accepted = accepted;
+            poll
+        };
+        exchange.poll(poll_native(None, vec![])).unwrap();
+        let sid = next_session_ref();
+        let id = next_operation_ref();
+        let control = next_operation_ref();
+        let mut receivers = Vec::new();
+        for (execution_id, action) in [
+            (
+                id.clone(),
+                Action::NativeCommand {
+                    command: "k".into(),
+                },
+            ),
+            (
+                control.clone(),
+                Action::NativeCancel {
+                    operation_id: id.clone(),
+                },
+            ),
+        ] {
+            let (result, rx) = mpsc::channel();
+            receivers.push(rx);
+            exchange
+                .nodes
+                .lock()
+                .unwrap()
+                .get_mut("test-node")
+                .unwrap()
+                .pending
+                .push_back(Pending {
+                    request: Request {
+                        session_id: sid.clone(),
+                        execution_id,
+                        action,
+                    },
+                    result,
+                    delivered: false,
+                    accepted: false,
+                    last_active: Instant::now(),
+                    archive_blocked: false,
+                    workspace: workspace.clone(),
+                });
+        }
+        let dir = workspace
+            .ensure_session_artifact_dir(&sid.id)
+            .unwrap()
+            .join("node-receipts");
+        fs::write(&dir, b"unavailable").unwrap();
+        let first = exchange.poll(poll_native(None, vec![])).unwrap();
+        assert_eq!(first.request.unwrap().execution_id, id);
+        let receipt = Receipt {
+            execution_id: id.clone(),
+            session_id: sid,
+            outcome: Outcome::Failed {
+                message: "test receipt".into(),
+            },
+        };
+        let second = exchange
+            .poll(poll_native(Some(receipt.clone()), vec![id.clone()]))
+            .unwrap();
+        assert_eq!(second.deferred_receipt, Some(id.clone()));
+        assert!(second.acknowledged.is_none());
+        assert_eq!(second.request.unwrap().execution_id, control);
+        assert!(receivers[0].try_recv().is_err());
+        fs::remove_file(dir).unwrap();
+        let third = exchange
+            .poll(poll_native(Some(receipt), vec![id.clone(), control]))
+            .unwrap();
+        assert_eq!(third.acknowledged, Some(id));
+        assert!(third.request.is_none());
+        assert!(matches!(
+            receivers[0].try_recv().unwrap(),
+            Outcome::Failed { .. }
+        ));
     }
 }
