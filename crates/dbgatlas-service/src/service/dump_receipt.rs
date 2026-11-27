@@ -255,6 +255,7 @@ mod tests {
                     environment_id: "node".into(),
                     pid: 42,
                     creation_time_100ns: Some(123),
+                    linux_start: None,
                 },
                 file_sha256: Some("7".repeat(64)),
             },

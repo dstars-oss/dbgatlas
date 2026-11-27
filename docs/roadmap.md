@@ -11,6 +11,7 @@
 | API inventory | One method registry supplies RPC routes and MCP tools | [method_registry.rs](../crates/dbgatlas-service/src/method_registry.rs) |
 | Sessions and executions | Service-owned accepted tasks, finite waits, same-instance deduplication, canonical session.* / execution.* with legacy aliases | [execution.rs](../crates/dbgatlas-service/src/service/execution.rs) |
 | Debug execution | Per-session engine owner, separate loopback TCP connections for JSONL v10 commands/events, control, and worker lifetime; peer PID checks at startup, epoch-checked interrupt/cancel, file/launch targets and explicit invasive/noninvasive attach | [worker transport model](worker-model.md), [host_debug.rs](../crates/dbgatlas-service/src/service/host_debug.rs) |
+| Linux GDB | A GDB/MI process per session, local launch and explicit invasive attach, native console commands, run epochs and durable output | [Linux GDB backend](gdb-backend.md) |
 | Command output | Raw command previews, live/final UTF-8 cursor reads and separate session streams; full files retain session/execution producer attribution | [output_read.rs](../crates/dbgatlas-service/src/service/output_read.rs) |
 | ETW | Dedicated recording worker owns NativeEtwController, native session and real-time consumer; service owns admission and final artifact registration | [host_recording.rs](../crates/dbgatlas-service/src/service/host_recording.rs) |
 | TTD recording | Dedicated worker runs identity helpers, recorder and stop tools; helper ownership handshake and Job protect process cleanup | [recording_support.rs](../crates/dbgatlas-service/src/service/recording_support.rs) |
@@ -47,7 +48,7 @@ Real Codex app-server MCP calls cover discovery, short/long commands, output rea
 
 Execution get/read and retry keys retain only this service instance's runtime association. `execution.list` reads persisted facts and projects old unfinished records as unknown; this does not restore a debugger after restart. Historical executions and their updates are stored in the controller catalog.
 
-Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. `history.query(action=workspace, target_session_id=...)` pages executions from sessions opened with the same verified Windows dump, TTD trace or live process in the workspace. See the [target history contract](workspace-model.md#按目标查找历史). Linux remains planned.
+Management and `history.query` discover workspaces from the service catalog. History and provenance remain queryable when project files are offline. Output reads validate the registered identity and file location. Command output and archived session streams are checked against the registered length. Archive failures retain known execution outcomes and references to completed writes. `history.query(action=workspace, target_session_id=...)` pages executions from sessions opened with the same verified dump, trace or process instance in the workspace. `history.query(action=provenance, session_id=...)` resolves explicit playback inputs to the producer session, producer execution and recording metadata. See the [workspace history contract](workspace-model.md#按目标查找历史).
 
 ## Validation evidence
 
@@ -75,3 +76,5 @@ Windows user crash-dump snapshots omit the optional scope frame index so opening
 [Iteration 6 local TCP validation](iteration-6-local-validation.md) records the three established loopback connections, independent cancel/interrupt during live debugging, and installed Dump, ETW and TTD smoke results.
 
 [Iteration 8 validation](iteration-8-validation.md) records matching a reopened dump, rejecting a replaced file, independent TTD positions, live-process matching, and reading archived output after a service restart.
+
+[Iteration 9 validation](iteration-9-validation.md) records the CentOS GDB launch, attach, control, output and restart checks. [Iteration 10 validation](iteration-10-validation.md) records Windows TTD recording, replay and provenance before and after an installed service restart.

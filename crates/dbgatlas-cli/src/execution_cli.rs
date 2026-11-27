@@ -36,6 +36,9 @@ pub(super) struct Open {
     /// Execution environment. Remote file targets use a filename in the node inputs directory.
     #[arg(long, default_value = "local")]
     environment_id: String,
+    /// Defaults to the native debugger supported by the selected environment.
+    #[arg(long, value_parser = ["dbgeng", "gdb"])]
+    backend: Option<String>,
     #[arg(long)]
     project_root: PathBuf,
     #[arg(long, group = "target")]
@@ -178,7 +181,7 @@ impl SessionCommand {
                 (
                     open.endpoint,
                     "session.open",
-                    json!({"project_root":absolute_path(open.project_root)?,"backend":"dbgeng","environment_id":open.environment_id,"target":target,"worker_identity":open.worker_identity,"startup_timeout_ms":open.startup_timeout_ms,"wait_ms":open.wait_ms}),
+                    json!({"project_root":absolute_path(open.project_root)?,"backend":open.backend,"environment_id":open.environment_id,"target":target,"worker_identity":open.worker_identity,"startup_timeout_ms":open.startup_timeout_ms,"wait_ms":open.wait_ms}),
                 )
             }
             Self::Exec {

@@ -81,6 +81,15 @@ pub struct ProcessInstance {
     /// Windows FILETIME, in 100 ns ticks. Never compare this with a Unix timestamp.
     #[serde(default, with = "optional_u64_string")]
     pub creation_time_100ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_start: Option<LinuxProcessStart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxProcessStart {
+    pub boot_id: String,
+    /// Kernel clock ticks since boot, measured by /proc/<pid>/stat.
+    pub ticks: u64,
 }
 mod optional_u64_string {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -110,11 +119,25 @@ impl ProcessInstance {
     pub fn same_instance(&self, other: &Self) -> bool {
         self.environment_id == other.environment_id
             && self.pid == other.pid
-            && self.creation_time_100ns.is_some()
-            && self.creation_time_100ns == other.creation_time_100ns
+            && match (&self.linux_start, &other.linux_start) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => {
+                    self.creation_time_100ns.is_some()
+                        && self.creation_time_100ns == other.creation_time_100ns
+                }
+                _ => false,
+            }
     }
 
     pub fn history_identity(&self) -> Option<String> {
+        if let Some(start) = &self.linux_start {
+            return (self.pid != 0 && !start.boot_id.is_empty()).then(|| {
+                format!(
+                    "process:linux:{}:{}:{}:{}",
+                    self.environment_id, start.boot_id, self.pid, start.ticks
+                )
+            });
+        }
         self.creation_time_100ns
             .filter(|time| *time != 0 && self.pid != 0)
             .map(|time| format!("process:{}:{}:{time}", self.environment_id, self.pid))
@@ -280,6 +303,7 @@ mod tests {
             environment_id: "local".into(),
             pid: 1,
             creation_time_100ns: Some(134391239094521174),
+            linux_start: None,
         };
         let json = serde_json::to_value(&value).unwrap();
         assert_eq!(json["creation_time_100ns"], "134391239094521174");
@@ -300,6 +324,7 @@ mod tests {
             environment_id: "a".into(),
             pid: 7,
             creation_time_100ns: None,
+            linux_start: None,
         };
         assert!(!a.same_instance(&a));
         let b = ProcessInstance {

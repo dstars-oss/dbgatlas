@@ -328,6 +328,96 @@ fn recording_ttd_registers_run_trace_and_metadata() {
     assert_eq!(metadata["status"], "completed");
     assert_eq!(metadata["mode"], "attach");
     assert_eq!(metadata["traces"].as_array().unwrap().len(), 1);
+
+    let rpc = |host: &ServiceHost, method: &str, params: Value| {
+        let reply = host.handle_rpc(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: method.into(),
+            params: Some(params),
+        });
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        reply.result.unwrap()
+    };
+    let trace = &result["trace_artifacts"][0]["artifact_ref"];
+    let spoofed = host.handle_rpc(JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: "session.open".into(),
+        params: Some(json!({
+            "project_root":temp.path(),
+            "target":{"kind":"file","path":result["primary_trace_path"]},
+            "input_artifact_ref":trace,
+        })),
+    });
+    assert!(
+        spoofed.error.is_some(),
+        "caller-provided source was accepted"
+    );
+    let replay = rpc(
+        &host,
+        "session.open",
+        json!({
+            "project_root":temp.path(), "target":{"kind":"file","artifact_ref":trace},
+            "wait_ms":30000,
+        }),
+    );
+    let replay_id = &replay["session_id"]["id"];
+    rpc(
+        &host,
+        "session.close",
+        json!({"session_id":replay_id,"wait_ms":30000}),
+    );
+    drop(host);
+
+    let restarted = ServiceHost::with_mock_workers();
+    let provenance = rpc(
+        &restarted,
+        "history.query",
+        json!({
+            "action":"provenance","project_root":temp.path(),"session_id":replay_id,
+        }),
+    );
+    let input = &provenance["input_artifacts"][0];
+    assert_eq!(input["artifact"]["artifact_id"], trace.clone());
+    assert_eq!(
+        input["producer_session"]["session_id"],
+        result["recording_id"]
+    );
+    assert_eq!(
+        input["producer_execution"]["operation_id"],
+        result["operation_id"]
+    );
+    let source = rpc(
+        &restarted,
+        "history.query",
+        json!({
+            "action":"output","project_root":temp.path(),
+            "artifact_id":input["recording_metadata"][0]["artifact_id"],
+        }),
+    );
+    let source: Value = serde_json::from_str(source["text"].as_str().unwrap()).unwrap();
+    assert_eq!(source["target"], metadata["target"]);
+    assert_eq!(source["options"], metadata["options"]);
+    let reverse = rpc(
+        &restarted,
+        "history.query",
+        json!({
+            "action":"provenance","project_root":temp.path(),"artifact_id":trace,
+        }),
+    );
+    assert_eq!(reverse["consumer_sessions"], json!([replay["session_id"]]));
+    let ongoing = rpc(
+        &restarted,
+        "history.query",
+        json!({
+            "action":"workspace","project_root":temp.path(),"session_id":recording_id,
+        }),
+    );
+    assert_eq!(
+        ongoing["operations"][0]["operation_id"],
+        result["operation_id"]
+    );
 }
 
 #[test]

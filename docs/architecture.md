@@ -80,7 +80,7 @@ CLI、MCP 和管理页面必须复用平台业务实现。这里的控制层是�
 2. 迭代 3 明确命令等待、中断和长操作交互；不得将现有超时杀 worker 行为描述为目标规格。
 3. 迭代 4 实现历史存储，迭代 8 按打开时确认的目标身份关联跨会话历史。重新打开目标时创建新的调试会话。
 4. 迭代 6 已验证 Windows 节点接入和远端 minidump 诊断。迭代 7 通过安装态 MCP 的 `session.open` 打开 `kind: kdnet`，由调试主机上的专用 DbgEng worker 持有会话。目标内核暂停期间，worker 继续响应调试命令。会话记录将调试主机标为后端环境，将目标标为外部内核。用户态调试通过 Windows 节点运行，支持 Dump 原生命令、进程启动和附加。[双机验收记录](iteration-7-kernel-validation.md)
-5. GDB、官方 DbgX MCP 等接入方案按实际能力验证选择，不强制所有后端使用 C++ DLL，不预先替换现有 DbgEng。
+5. Linux GDB 通过原生 MI 接入同一会话、执行和历史契约。其他后端按实际能力选择接入方式。[Linux GDB 后端](gdb-backend.md)
 
 当前 `/rpc` 和 `/mcp` 使用 loopback 并校验浏览器 `Origin`。Windows 节点使用管理员在本机选定的 IP 和端口接入。安装包固定服务端证书，节点注册后用独立凭据报告心跳。安装与验证命令见[安装配置](install-configuration.md)及根目录 AGENTS.md。
 

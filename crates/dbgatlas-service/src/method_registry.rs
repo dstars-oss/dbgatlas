@@ -81,6 +81,17 @@ fn method_route(name: &str) -> MethodRoute {
     }
 }
 
+const LOCAL_DEBUGGER: &str = if cfg!(target_os = "linux") {
+    "gdb"
+} else {
+    "dbgeng"
+};
+const DEBUGGER_CHOICES: &[&str] = if cfg!(target_os = "linux") {
+    &["gdb", "dbgeng"]
+} else {
+    &["dbgeng"]
+};
+
 fn registered_method_descriptors() -> Vec<Value> {
     let mut tools = vec![
         mcp_tool(
@@ -90,7 +101,7 @@ fn registered_method_descriptors() -> Vec<Value> {
         ),
         mcp_tool(
             "history.query",
-            "Browse the central catalog. Use action=workspace with target_session_id to find executions from sessions opened with the same confirmed target. Use action=output with a raw_output reference to read original output.",
+            "Browse the central catalog. Use action=workspace with target_session_id to find sessions opened with the same confirmed target. Use action=provenance with session_id to trace session inputs to their producers, or with artifact_id to find consumers. Use action=output to read registered text.",
             json!({"type":"object","properties":{
                 "action":{"enum":["overview","workspace","history","provenance","output","facts"]},"project_root":{"type":"string"},"workspace_root":{"type":"string"},
                 "execution_id":{"type":"string"},"session_id":{"type":"string"},"target_session_id":{"type":"string","description":"For action=workspace, the current or historical session ID whose initial target selects matching sessions in this workspace."},"artifact_id":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
@@ -421,9 +432,9 @@ fn execution_descriptors() -> Vec<Value> {
     let mut tools = vec![
         mcp_tool(
             "session.open",
-            "Open a dbgeng session. The service owns opening after the wait budget expires; use the returned session/execution IDs to observe it. Do not automatically replay a launch after losing its response.",
+            "Open a native debug session in the selected environment. On Linux, GDB supports launch and invasive attach. The service owns opening after the wait budget expires; use the returned session and execution IDs to observe it.",
             schema(
-                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"Use local for KDNET. A Windows node with debug.user_mode.v1 accepts its own PID, absolute executable path or provisioned .dmp filename. A dump.diagnostics.v1 node accepts only a provisioned .dmp filename."},"backend":{"enum":["dbgeng"],"default":"dbgeng"},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
+                json!({"project_root":{"type":"string"},"environment_id":{"type":"string","description":"Paths and PIDs belong to the selected environment. A Windows dump.diagnostics.v1 node accepts only a provisioned .dmp filename."},"backend":{"enum":DEBUGGER_CHOICES,"default":LOCAL_DEBUGGER},"target":target,"worker_identity":{"enum":["default","active_interactive_user"]},"startup_timeout_ms":{"type":"integer","minimum":1},"wait_ms":wait}),
                 json!(["project_root", "target"]),
             ),
         ),
@@ -479,7 +490,7 @@ fn execution_descriptors() -> Vec<Value> {
             "session.help",
             "Get focused native execution, observation, output and control guidance for a session or backend.",
             schema(
-                json!({"session_id":reference,"backend":{"enum":["dbgeng"]},"topic":{"enum":["overview","execution","output","control"],"default":"overview"}}),
+                json!({"session_id":reference,"backend":{"enum":DEBUGGER_CHOICES},"topic":{"enum":["overview","execution","output","control"],"default":"overview"}}),
                 json!([]),
             ),
         ),

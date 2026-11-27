@@ -328,6 +328,10 @@ mod dump_exchange;
 mod dump_receipt;
 mod dump_session;
 mod execution;
+#[cfg(any(test, target_os = "linux"))]
+mod gdb_mi;
+#[cfg(target_os = "linux")]
+mod gdb_worker;
 mod host_service;
 mod host_worker_ops;
 mod management;
@@ -540,6 +544,9 @@ pub struct WorkerCreateRequest {
 }
 
 pub trait WorkerSupervisor: Send + Sync {
+    fn debug_backend(&self) -> &'static str {
+        "dbgeng"
+    }
     fn check_kdnet_close(
         &self,
         _worker: &WorkerHandle,

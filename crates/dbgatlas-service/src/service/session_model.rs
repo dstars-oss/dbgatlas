@@ -307,7 +307,14 @@ impl ServiceHost {
             ConnectionState::Connected
         };
         session.updated_at = Timestamp::now();
-        session.capabilities = if backend == "dbgeng" {
+        session.capabilities = if backend == "gdb" {
+            vec![
+                "exec".into(),
+                "close".into(),
+                "force_close".into(),
+                "interrupt".into(),
+            ]
+        } else if backend == "dbgeng" {
             vec!["exec".into(), "close".into(), "force_close".into()]
         } else if backend == "ttd" {
             vec!["status".into(), "force_close".into()]
@@ -659,6 +666,11 @@ pub(super) fn apply_snapshot(
         snapshot.context["kdnet_connection"] = json!(session.connection);
         snapshot.context["engine"]["observed_at"] = json!(snapshot.observed_at);
     } else {
+        if snapshot.context["engine"]["backend"] == "gdb"
+            && snapshot.context["engine"]["connection"] == "disconnected"
+        {
+            session.connection = ConnectionState::Disconnected;
+        }
         session.target_state = StateObservation {
             state: snapshot.target_state,
             observed_at: snapshot.observed_at,

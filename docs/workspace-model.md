@@ -27,6 +27,14 @@ DbgAtlas 将调试历史集中保存在服务数据库，将产物与分析笔�
 
 结果包含匹配会话的操作历史。原生命令改变调试对象时，查看执行记录中的现场和输出来判断该次命令作用于哪个对象。当前线程、栈帧和回放位置归各自的调试会话管理。项目目录离线时可检索数据库，返回的输出引用在文件恢复可访问后可读。
 
+### 从回放查录制
+
+TTD 录制返回 `trace_artifacts`。用其中的 `artifact_ref` 作为同一工作区 `session.open` 的 `target.artifact_ref` 打开回放。随后对回放的会话 ID 执行 `history.query(action=provenance, session_id=...)`。服务按已登记的输入引用返回产物、生产会话、生产执行和关联的录制元数据。
+
+用返回的 `recording_metadata[*].artifact_id` 读取 `recording.json`，可查看目标、采集选项、开始和结束时间、超时、失败及警告。用 `producer_session.session_id.id` 查询 `history.query(action=workspace, session_id=...)`，可分页浏览录制会话的执行记录。按 `artifact_id` 查询 provenance 时，会返回所有显式使用该产物的会话。
+
+工作区离线时仍能查到目录库中的生产关系，录制元数据正文随项目文件读取。
+
 ### 故障后的查询与归档
 
 服务重新打开格式受支持的中心库时，在同一事务内补建缺失的查询索引。索引定义见 [history_indexes.sql](../crates/dbgatlas-workspace/src/history_indexes.sql)。备份需要同时保留中心库和项目文件。

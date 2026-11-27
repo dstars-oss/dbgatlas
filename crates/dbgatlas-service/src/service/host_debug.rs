@@ -98,7 +98,7 @@ impl ServiceHost {
                         artifacts: vec![],
                     },
                 );
-                self.bind_session_worker(&session_id, &worker, "dbgeng")?;
+                self.bind_session_worker(&session_id, &worker, self.supervisor.debug_backend())?;
             }
             self.set_session_terminal(&session_id, true, cleanup_complete, Some(message.clone()))?;
             self.record_failed_session_create(&workspace, &operation_id, &session_id, &message)?;
@@ -136,7 +136,11 @@ impl ServiceHost {
         self.lock_state()?
             .sessions
             .insert(session_id.to_string(), session.clone());
-        self.bind_session_worker(&session_id, &session.worker, "dbgeng")?;
+        self.bind_session_worker(
+            &session_id,
+            &session.worker,
+            self.supervisor.debug_backend(),
+        )?;
         let registered_start_writes = match register_worker_writes(
             &workspace,
             &operation_id,
@@ -434,6 +438,21 @@ impl ServiceHost {
                 Err(error) => Err(error),
             }
         };
+        if self.supervisor.debug_backend() == "gdb"
+            && matches!(&result, Err(ServiceError::SessionBusy(_)))
+        {
+            let mut state = self.lock_state()?;
+            if let Some(summary) = state
+                .summaries
+                .get_mut(session.session_id.id.as_str())
+                .filter(|summary| summary.lifecycle == dbgatlas_model::SessionLifecycle::Closing)
+            {
+                summary.lifecycle = dbgatlas_model::SessionLifecycle::Active;
+                summary.updated_at = Timestamp::now();
+                self.persist_session(summary)?;
+            }
+            return Err(result.unwrap_err());
+        }
         let complete = result.is_ok();
         let message = result.as_ref().err().map(ToString::to_string);
         self.set_session_terminal(
@@ -546,7 +565,13 @@ impl ServiceHost {
                         .clamp(1, u32::MAX as u64) as u32
                 });
             let response = self
-                .start_open_operation(workspace, operation_id, session_id, &worker, "dbgeng")
+                .start_open_operation(
+                    workspace,
+                    operation_id,
+                    session_id,
+                    &worker,
+                    self.supervisor.debug_backend(),
+                )
                 .and_then(|()| {
                     let message = WorkerRequest::StartDebugSession {
                         session_id: session_id.clone(),

@@ -135,12 +135,42 @@ impl ServiceHost {
         }
         .to_string();
         if legacy == "debug.session.create" {
-            if params.get("backend").is_some_and(|v| v != "dbgeng") {
+            if params.get("input_artifact_ref").is_some() {
                 return Err(ServiceError::Rpc(
-                    "unsupported backend; session.open currently supports dbgeng".into(),
+                    "use target.artifact_ref to select a registered input".into(),
                 ));
             }
-            if params.get("environment_id").is_some_and(|v| v != "local") {
+            let remote = params.get("environment_id").is_some_and(|v| v != "local");
+            let backend = if remote {
+                "dbgeng"
+            } else {
+                self.supervisor.debug_backend()
+            };
+            if params.get("backend").is_some_and(|value| value != backend) {
+                return Err(ServiceError::Rpc(format!(
+                    "the selected environment supports backend {backend}"
+                )));
+            }
+            if backend == "gdb" {
+                match params["target"]["kind"].as_str() {
+                    Some("launch") => {}
+                    Some("attach") if params["target"]["mode"] == "invasive" => {}
+                    _ => {
+                        return Err(ServiceError::Rpc(
+                            "GDB supports launch and attach with mode=\"invasive\"".into(),
+                        ));
+                    }
+                }
+                if params
+                    .get("worker_identity")
+                    .is_some_and(|value| value != "default")
+                {
+                    return Err(ServiceError::Rpc(
+                        "GDB runs as the DbgAtlas service account".into(),
+                    ));
+                }
+            }
+            if remote {
                 let id = params["environment_id"]
                     .as_str()
                     .ok_or_else(|| ServiceError::Rpc("invalid environment_id".into()))?;
@@ -513,13 +543,26 @@ impl ServiceHost {
         if summary.backend_environment.id != "local" {
             return self.run_dump_action(summary, method, params);
         }
+        let gdb = self.supervisor.debug_backend() == "gdb";
         match method {
             "debug.session.create" => self.debug_session_create(Some(params)),
             "debug.eval" => self.debug_eval(Some(params)),
             "debug.eval_steps" => self.debug_eval_steps(Some(params)),
-            "debug.modules" => self.debug_builtin_eval(Some(params), "debug.modules", "lm"),
-            "debug.threads" => self.debug_builtin_eval(Some(params), "debug.threads", "~"),
-            "debug.stack" => self.debug_builtin_eval(Some(params), "debug.stack", "k"),
+            "debug.modules" => self.debug_builtin_eval(
+                Some(params),
+                "debug.modules",
+                if gdb { "info sharedlibrary" } else { "lm" },
+            ),
+            "debug.threads" => self.debug_builtin_eval(
+                Some(params),
+                "debug.threads",
+                if gdb { "info threads" } else { "~" },
+            ),
+            "debug.stack" => self.debug_builtin_eval(
+                Some(params),
+                "debug.stack",
+                if gdb { "backtrace" } else { "k" },
+            ),
             "debug.add_symbols" => self.debug_add_symbols(Some(params)),
             "debug.read_memory" => self.debug_read_memory(Some(params)),
             "session.interrupt" => self.session_interrupt(Some(params)),
@@ -639,7 +682,11 @@ impl ServiceHost {
                         .summaries
                         .get(job.scope.session_id.id.as_str())
                         .is_some_and(|session| {
-                            (session.target.kind == "kernel"
+                            ((session.target.kind == "kernel"
+                                || session
+                                    .worker
+                                    .as_ref()
+                                    .is_some_and(|worker| worker.backend == "gdb"))
                                 && session.lifecycle == dbgatlas_model::SessionLifecycle::Active)
                                 || (super::dump_session::is_native(session)
                                     && !session.cleanup.complete)
@@ -1079,9 +1126,13 @@ impl ServiceHost {
         } else {
             None
         };
+        let backend = session
+            .as_ref()
+            .and_then(|session| session["worker"]["backend"].as_str())
+            .unwrap_or_else(|| self.supervisor.debug_backend());
         if params
             .get("backend")
-            .is_some_and(|backend| backend != "dbgeng")
+            .is_some_and(|requested| requested != backend)
         {
             return Err(ServiceError::Rpc("unsupported backend".into()));
         }
@@ -1091,10 +1142,12 @@ impl ServiceHost {
             .is_some_and(|id| id != "local")
         {
             "Node minidump diagnostics: use session.exec with r, r rip, k, lm or ~. Read verified output with execution.read; close with session.close. Reuse the execution ID after a network interruption."
+        } else if backend == "gdb" && topic == "execution" {
+            "Use native GDB commands such as break, continue, backtrace and x. After continue, observe session.get and use session.interrupt to stop a running target. wait_ms only limits observation. Read the result with execution.get and execution.read."
         } else {
             text
         };
-        Ok(json!({"backend":"dbgeng","topic":topic,"text":text,"session":session}))
+        Ok(json!({"backend":backend,"topic":topic,"text":text,"session":session}))
     }
 
     pub(super) fn capture_execution_start(&self, id: &OperationRef) -> Result<(), ServiceError> {

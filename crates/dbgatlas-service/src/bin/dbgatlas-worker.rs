@@ -384,6 +384,7 @@ impl WorkerState {
             environment_id: "local".into(),
             pid,
             creation_time_100ns: Some(creation_time),
+            linux_start: None,
         });
         let mut context = serde_json::json!({
             "thread_id": engine.thread_id,

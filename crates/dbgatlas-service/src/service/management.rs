@@ -196,6 +196,17 @@ impl ServiceHost {
             );
         }
         if action == "provenance" {
+            if let Some(session) = params.get("session_id").filter(|value| !value.is_null()) {
+                if !params["artifact_id"].is_null() {
+                    return Err(ServiceError::Rpc(
+                        "provenance accepts either session_id or artifact_id".into(),
+                    ));
+                }
+                return session_input_provenance(
+                    &workspace,
+                    serde_json::from_value(session.clone())?,
+                );
+            }
             let id: ArtifactRef = serde_json::from_value(params["artifact_id"].clone())?;
             let artifact = workspace
                 .get_artifact(&id)?
@@ -278,6 +289,54 @@ impl ServiceHost {
         };
         Ok(response)
     }
+}
+
+fn session_input_provenance(workspace: &Workspace, id: SessionRef) -> Result<Value, ServiceError> {
+    let session = workspace
+        .get_session(&id)?
+        .ok_or_else(|| ServiceError::SessionNotFound(id.to_string()))?;
+    let mut inputs = Vec::with_capacity(session.input_artifacts.len());
+    for reference in session.input_artifacts {
+        let artifact = workspace.get_artifact(&reference)?;
+        let producer_session = artifact
+            .as_ref()
+            .and_then(|artifact| artifact.producer_session_id.as_ref())
+            .map(|producer| workspace.get_session(producer))
+            .transpose()?
+            .flatten();
+        let producer_execution = artifact
+            .as_ref()
+            .and_then(|artifact| artifact.producer_execution_id.as_ref())
+            .map(|producer| workspace.get_operation(producer))
+            .transpose()?
+            .flatten();
+        let mut recording_metadata = Vec::new();
+        if producer_session
+            .as_ref()
+            .is_some_and(|producer| producer.kind == dbgatlas_model::SessionKind::Recording)
+        {
+            if let Some(execution) = &producer_execution {
+                for reference in &execution.artifacts {
+                    if let Some(metadata) = workspace.get_artifact(reference)? {
+                        if metadata.kind == "recording.metadata"
+                            && metadata.producer_execution_id.as_ref()
+                                == Some(&execution.operation_id)
+                        {
+                            recording_metadata.push(metadata);
+                        }
+                    }
+                }
+            }
+        }
+        inputs.push(json!({
+            "artifact_id":reference,
+            "artifact":artifact,
+            "producer_session":producer_session,
+            "producer_execution":producer_execution,
+            "recording_metadata":recording_metadata,
+        }));
+    }
+    Ok(json!({"session_id":id, "input_artifacts":inputs}))
 }
 
 fn session_view(session: &dbgatlas_model::Session, current: bool) -> Result<Value, ServiceError> {

@@ -35,6 +35,11 @@ impl ServiceHost {
     }
 
     pub fn with_process_workers() -> Result<Self, ServiceError> {
+        #[cfg(target_os = "linux")]
+        return Ok(Self::new(
+            Arc::new(super::gdb_worker::Supervisor::default()),
+        ));
+        #[cfg(not(target_os = "linux"))]
         Ok(Self::new(Arc::new(ProcessWorkerSupervisor::new()?)))
     }
 
@@ -372,6 +377,7 @@ impl ServiceHost {
             "session_count": state.sessions.len(),
             "operation_count": state.operations.len(),
             "external_api": "json-rpc-2.0-over-http",
+            "debug_backend": self.supervisor.debug_backend(),
             "api_version":"0.4.0",
             "service_instance":self.service_instance,
         }))

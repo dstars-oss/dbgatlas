@@ -42,14 +42,40 @@ pub fn inspect(pid: u32) -> io::Result<ProcessInstance> {
             environment_id: "local".into(),
             pid,
             creation_time_100ns: Some(result?),
+            linux_start: None,
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (_, after_comm) = stat
+            .rsplit_once(')')
+            .ok_or_else(|| io::Error::other("invalid process stat"))?;
+        let ticks = after_comm
+            .split_ascii_whitespace()
+            .nth(19)
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| io::Error::other("missing process start ticks"))?;
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .to_owned();
+        if boot_id.is_empty() {
+            return Err(io::Error::other("missing Linux boot ID"));
+        }
+        Ok(ProcessInstance {
+            environment_id: "local".into(),
+            pid,
+            creation_time_100ns: None,
+            linux_start: Some(dbgatlas_model::LinuxProcessStart { boot_id, ticks }),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(ProcessInstance {
             environment_id: "local".into(),
             pid,
             creation_time_100ns: None,
+            linux_start: None,
         })
     }
 }
