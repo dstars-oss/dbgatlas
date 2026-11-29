@@ -110,12 +110,30 @@ impl HistoryStore {
 
     pub fn remote_environments(&self) -> Result<Vec<serde_json::Value>, WorkspaceError> {
         self.db(|db| {
-            let mut stmt = db.prepare("SELECT id,computer,version,peer,last_seen FROM remote_environments ORDER BY computer,id")?;
+            let mut stmt = db.prepare("SELECT n.id,n.computer,n.version,n.peer,n.last_seen,m.value
+                FROM remote_environments n LEFT JOIN remote_environment_metadata m ON m.id=n.id ORDER BY n.computer,n.id")?;
             let rows = stmt.query_map([], |r| Ok(serde_json::json!({
                 "environment_id": r.get::<_,String>(0)?, "computer":r.get::<_,String>(1)?,
-                "version":r.get::<_,String>(2)?, "peer":r.get::<_,String>(3)?, "last_seen_ms":r.get::<_,i64>(4)?
+                "version":r.get::<_,String>(2)?, "peer":r.get::<_,String>(3)?, "last_seen_ms":r.get::<_,i64>(4)?,
+                "metadata":r.get::<_,Option<String>>(5)?.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             })))?;
             Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        })
+    }
+
+    pub fn save_environment_metadata(
+        &self,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), WorkspaceError> {
+        let value = serde_json::to_string(value)?;
+        self.db(|db| {
+            db.execute(
+                "INSERT INTO remote_environment_metadata(id,value) VALUES(?1,?2)
+                ON CONFLICT(id) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
+                params![id, value],
+            )?;
+            Ok(())
         })
     }
 
@@ -140,6 +158,20 @@ impl HistoryStore {
                 "SELECT e.record FROM executions e JOIN sessions s
              ON s.workspace_id=e.workspace_id AND s.id=e.session_id
              WHERE e.id=?1 AND json_extract(s.record,'$.context.node_instance') IS NOT NULL",
+                [id.id.as_str()],
+            )
+        })
+    }
+
+    pub fn environment_execution(
+        &self,
+        id: &OperationRef,
+    ) -> Result<Option<OperationRecord>, WorkspaceError> {
+        self.db(|db| {
+            record(
+                db,
+                "SELECT record FROM executions WHERE id=?1 AND session_id IS NULL
+            AND json_extract(record,'$.adapter_id')='environment'",
                 [id.id.as_str()],
             )
         })
@@ -212,7 +244,11 @@ impl HistoryStore {
                 "CREATE TABLE IF NOT EXISTS remote_environments (
                 id TEXT PRIMARY KEY, key_hash TEXT NOT NULL, computer TEXT NOT NULL,
                 version TEXT NOT NULL, peer TEXT NOT NULL, last_seen INTEGER NOT NULL
-            )",
+            );
+            CREATE TABLE IF NOT EXISTS remote_environment_metadata (
+                id TEXT PRIMARY KEY REFERENCES remote_environments(id) ON DELETE CASCADE,
+                value TEXT NOT NULL
+            );",
             )?;
             tx.commit()?;
             *slot = Some(db);
@@ -580,6 +616,15 @@ impl Workspace {
     }
 
     pub fn append_operation(&self, record_in: &OperationRecord) -> Result<(), WorkspaceError> {
+        self.append_operation_with_artifacts(record_in, &[])
+    }
+
+    pub fn append_operation_with_artifacts(
+        &self,
+        record_in: &OperationRecord,
+        artifacts: &[ArtifactMetadata],
+    ) -> Result<(), WorkspaceError> {
+        self.validate_artifact_paths(artifacts)?;
         self.history.db(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let id = record_in.operation_id.id.as_str();
@@ -609,6 +654,7 @@ impl Workspace {
                 "UPDATE workspaces SET last_activity=max(last_activity,?2) WHERE id=?1",
                 params![self.wid(),now],
             )?;
+            self.insert_artifacts(&tx, artifacts)?;
             tx.commit()?;
             Ok(())
         })

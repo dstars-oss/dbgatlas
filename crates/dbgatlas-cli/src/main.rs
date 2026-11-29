@@ -42,6 +42,11 @@ enum Commands {
         #[command(subcommand)]
         command: NodeCommand,
     },
+    /// List and operate enrolled environments.
+    Environment {
+        #[command(subcommand)]
+        command: environment_cli::EnvironmentCommand,
+    },
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -76,6 +81,7 @@ enum Commands {
     },
 }
 
+mod environment_cli;
 mod execution_cli;
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -88,6 +94,32 @@ enum NodeCommand {
     Uninstall,
     /// Send an authenticated heartbeat using the installed node configuration.
     Check,
+    /// Enable operations and set inventory metadata. Restart DbgAtlasNode to apply.
+    EnableEnvironment {
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Disable environment operations. Restart DbgAtlasNode to apply.
+    DisableEnvironment,
+    /// Set the explicit TCP forwarding destinations. Restart DbgAtlasNode to apply.
+    ConfigureTunnels {
+        #[arg(
+            long = "target",
+            required_unless_present = "disable",
+            conflicts_with = "disable"
+        )]
+        targets: Vec<SocketAddr>,
+        #[arg(long)]
+        disable: bool,
+    },
+    #[command(hide = true)]
+    RunEnvironmentCommand,
     #[command(hide = true)]
     Service,
 }
@@ -432,10 +464,36 @@ fn run() -> Result<()> {
                     node_client::uninstall()?;
                     println!("DbgAtlasNode uninstalled.");
                 }
+                NodeCommand::EnableEnvironment {
+                    alias,
+                    group,
+                    tags,
+                    description,
+                } => {
+                    node_client::configure_environment(Some(
+                        json!({"alias": alias, "group": group, "tags": tags, "description": description}),
+                    ))?;
+                    println!("Environment operations configured. Restart DbgAtlasNode to apply.");
+                }
+                NodeCommand::DisableEnvironment => {
+                    node_client::configure_environment(None)?;
+                    println!("Environment operations disabled. Restart DbgAtlasNode to apply.");
+                }
+                NodeCommand::ConfigureTunnels {
+                    targets,
+                    disable: _,
+                } => {
+                    node_client::configure_tunnels(targets)?;
+                    println!("TCP forwarding configuration saved. Restart DbgAtlasNode to apply.");
+                }
+                NodeCommand::RunEnvironmentCommand => {
+                    std::process::exit(node_client::run_environment_command()?)
+                }
                 NodeCommand::Service => node_client::dispatch()?,
             }
             Ok(())
         }
+        Commands::Environment { command } => environment_cli::run(command, cli.json),
         Commands::Session { command } => execution_cli::run(command.request()?, cli.json),
         Commands::Execution { command } => execution_cli::run(command.request()?, cli.json),
         Commands::Workspace { command } => run_workspace(command, cli.json),

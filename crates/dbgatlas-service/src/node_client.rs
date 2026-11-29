@@ -26,6 +26,9 @@ impl TimedSocket {
     pub(crate) fn allow_transfer(&mut self, budget: Duration) {
         self.until = Instant::now() + budget;
     }
+    pub(crate) fn into_tcp(self) -> TcpStream {
+        self.tcp
+    }
     fn remaining(&self) -> io::Result<Duration> {
         self.until
             .checked_duration_since(Instant::now())
@@ -86,10 +89,11 @@ impl NodeIdentity {
     }
 }
 
-struct Client {
+#[derive(Clone)]
+pub(crate) struct Client {
     endpoint: SocketAddr,
     tls: Arc<ClientConfig>,
-    identity: NodeIdentity,
+    pub(crate) identity: NodeIdentity,
 }
 
 impl Client {
@@ -131,7 +135,12 @@ impl Client {
             200,
         )?)?)
     }
-    fn post(&self, path: &str, body: &[u8], expected: u16) -> io::Result<Vec<u8>> {
+    fn begin_post(
+        &self,
+        path: &str,
+        body: &[u8],
+        upgrade: bool,
+    ) -> io::Result<StreamOwned<ClientConnection, TimedSocket>> {
         let deadline = Duration::from_secs(4);
         let tcp = TcpStream::connect_timeout(&self.endpoint, deadline)?;
         let session = ClientConnection::new(
@@ -140,14 +149,39 @@ impl Client {
         )
         .map_err(io::Error::other)?;
         let mut stream = StreamOwned::new(session, TimedSocket::new(tcp, deadline));
+        let connection = if upgrade {
+            "Upgrade\r\nUpgrade: dbgatlas-tunnel"
+        } else {
+            "close"
+        };
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
             self.endpoint,
             body.len()
         )?;
         stream.write_all(body)?;
         stream.flush()?;
+        Ok(stream)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_tunnel(
+        &self,
+        body: &[u8],
+    ) -> io::Result<StreamOwned<ClientConnection, TimedSocket>> {
+        let mut stream = self.begin_post(crate::tunnel_transport::CONNECT_PATH, body, true)?;
+        let expected = crate::tunnel_transport::UPGRADE;
+        let mut response = vec![0; expected.len()];
+        stream.read_exact(&mut response)?;
+        if response != expected {
+            return Err(io::Error::other("tunnel upgrade rejected"));
+        }
+        Ok(stream)
+    }
+
+    pub(crate) fn post(&self, path: &str, body: &[u8], expected: u16) -> io::Result<Vec<u8>> {
+        let stream = self.begin_post(path, body, false)?;
         let max_response = crate::dump_protocol::MAX_NODE_REQUEST;
         let mut reader = BufReader::new(stream.take((max_response + 8192) as u64));
         let mut line = String::new();
@@ -198,7 +232,12 @@ fn binary_dir() -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use windows::{check, dispatch, install, install_with_native_debug, uninstall};
+pub use crate::environment_node::run_command_helper as run_environment_command;
+#[cfg(windows)]
+pub use windows::{
+    check, configure_environment, configure_tunnels, dispatch, install, install_with_native_debug,
+    uninstall,
+};
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -223,7 +262,13 @@ mod windows {
         for name in crate::WINDOWS_SERVICE_REQUIRED_PAYLOAD_FILES
             .iter()
             .copied()
-            .chain(["node.key", "pairing.json", ENABLED_FILE])
+            .chain([
+                "node.key",
+                "pairing.json",
+                ENABLED_FILE,
+                crate::environment_node::CONFIG_FILE,
+                crate::tunnel_node::CONFIG_FILE,
+            ])
         {
             let file = dir.join(name);
             loop {
@@ -306,6 +351,24 @@ mod windows {
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub fn configure_environment(metadata: Option<serde_json::Value>) -> io::Result<()> {
+        let dir = install_dir()?;
+        let _lock = installation_lock(&dir)?;
+        if !dir.join("pairing.json").is_file() {
+            return Err(io::Error::other("DbgAtlasNode is not installed"));
+        }
+        crate::environment_node::configure(&dir, metadata)
+    }
+
+    pub fn configure_tunnels(targets: Vec<SocketAddr>) -> io::Result<()> {
+        let dir = install_dir()?;
+        let _lock = installation_lock(&dir)?;
+        if !dir.join("pairing.json").is_file() {
+            return Err(io::Error::other("DbgAtlasNode is not installed"));
+        }
+        crate::tunnel_node::configure(&dir, targets)
     }
 
     pub fn install() -> io::Result<()> {
@@ -563,6 +626,8 @@ mod windows {
             let _ = report(ServiceState::Stopped, 13);
             return;
         };
+        let environment = crate::environment_node::Agent::start(&dir, &client);
+        let tunnels = crate::tunnel_node::Agent::start(&dir, &client);
         let native_enabled = dir.join(ENABLED_FILE).is_file();
         let mut native = None;
         let mut last_contact = Instant::now();
@@ -650,6 +715,8 @@ mod windows {
             }
         }
         let _ = report(ServiceState::StopPending, 0);
+        drop(tunnels);
+        drop(environment);
         drop(node);
         if let Some(native) = native {
             native.shutdown();

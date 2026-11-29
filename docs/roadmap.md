@@ -52,6 +52,10 @@ Management and `history.query` discover workspaces from the service catalog. His
 
 ## Validation evidence
 
+Windows nodes can opt in to single-node shell execution and single-file uploads and downloads. `environment.list` includes alias, group, tags and live capabilities. These operations use their own execution IDs, and `execution.get` returns archived command output and transfer digests. See [Windows node operations](management-ui.md#windows-节点操作) and the [NT10 installed validation](iteration-11-validation.md).
+
+`environment.exec_many` dispatches across a fixed set of nodes and records each child execution. Controller loopback TCP listeners can forward through a registered node to its administrator-approved addresses. The CLI and MCP share batch submission and tunnel lifecycle methods. See [batch execution and TCP forwarding](management-ui.md#批量执行) and the [NT10 installed validation](iteration-12-validation.md).
+
 Windows nodes enroll through a single-use installation package issued by the local management page. The installed Windows service connects outbound over TLS. The controller persists registered environments in SQLite and exposes heartbeat status through `environment.list`. A node installed with `--native-debug` advertises `debug.user_mode.v1` and runs the existing user-mode execution coordinator for a provisioned minidump, launch or attach. It accepts cancellation and interruption while work is active and retains receipts until the controller archives them. Default nodes offer the five commands in `dump.diagnostics.v1`. Remote ETW and TTD remain planned. See [node enrollment validation](iteration-6-node-validation.md), [user-mode validation](iteration-7-user-mode-validation.md) and [node setup](management-ui.md#在已注册节点上调试-windows-用户态).
 
 - [Iteration 1 validation](iteration-1-validation.md): local release/install and representative debug/ETW smoke results, with explicit untested paths.

@@ -328,6 +328,11 @@ mod dump_exchange;
 mod dump_receipt;
 mod dump_session;
 mod execution;
+mod host_environment;
+mod host_environment_batch;
+mod host_tunnel;
+#[cfg(windows)]
+pub(crate) use platform::helper_job::HelperJob as EnvironmentCommandJob;
 #[cfg(any(test, target_os = "linux"))]
 mod gdb_mi;
 #[cfg(target_os = "linux")]

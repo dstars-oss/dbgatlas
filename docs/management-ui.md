@@ -50,6 +50,41 @@ management_enabled = true
 3. 用 `session.exec` 执行命令，用 `session.get` 查看现场。运行中的目标用 `session.interrupt` 暂停，正在执行的命令用 `execution.cancel` 请求取消。等待到期或连接恢复后，按原执行 ID 查询结果。每次执行最多回传 256 KiB UTF-8 输出。
 4. 用 `session.close` 正常分离。已确认的执行结果及输出保留在控制端工作区。
 
+### Windows 节点操作
+
+在已注册的 Windows 节点上，管理员运行以下命令启用操作并重启节点服务。别名、分组和标签均可省略。控制端保存节点上报的元数据，离线后仍可搜索。
+
+```powershell
+& "$env:ProgramFiles\DbgAtlasNode\dbgatlas.exe" node enable-environment --alias nt10 --group labs --tag windows
+Restart-Service DbgAtlasNode
+```
+
+- `environment.list` 接受 `search`、`group`、`tags` 和 `online`。命令和传输使用列表返回的 `environment_id`。节点一次受理一个操作。
+- `environment.exec` 接受控制端 `project_root`、`environment_id`、`command`、可选的 `shell`、`cwd` 和 `timeout_ms`。默认用 Windows PowerShell，也支持 `cmd`。默认工作目录为节点的 `inputs`，默认命令超时为 60 秒。命令超时时结束该命令的进程树。stdout 和 stderr 各保留 24 KiB 原始输入字节，解码为 UTF-8 文本，超出上限时保留截断标记。
+- `environment.upload` 接受控制端绝对文件路径 `local_path` 和节点相对路径 `remote_path`，按需创建节点侧父目录。`environment.download` 接受节点 `remote_path` 和控制端目标 `local_path`，也可用 `as_artifact: true` 保存到工作区。节点路径以 `%ProgramFiles%\DbgAtlasNode\inputs` 为根，单文件上限 256 MiB。传输按 SHA-256 核对，目标已有文件时返回失败。
+- 提交后保存返回的 `execution_id`，用 `execution.get` 查退出码、输出或传输摘要。指定 `wait_ms` 可在本次调用中等待结果。等待到期后操作继续。在节点和控制服务均存活的情况下，节点断线重连后补交结果。控制端在归档后确认接收，同一 ID 只派发一次。派发后若丢失结果，且原实例或核对期限内无法确认，状态为 `unknown`。已归档的结果可在控制服务重启后读回。
+
+节点命令以 `LocalService` 运行。控制端文件使用控制服务账户权限读写，现有 loopback 入口信任本机调用者。管理员可运行 `node disable-environment` 并重启节点服务，撤销该节点的操作能力。已传输的文件继续留在节点输入目录和控制端。
+
+#### 批量执行
+
+调用 `environment.exec_many` 时必须给出选择条件。先按 `environment_ids` 和 `aliases` 取并集，再按 `group` 和全部指定的 `tags` 筛选。仅提供分组或标签时，在已登记的节点中筛选。提交时固定目标清单，重复命中同一环境只执行一次。别名有歧义时使用 `environment_id`。
+
+每批最多 64 个环境，`max_parallel` 默认为 4，上限为 16。`timeout_ms` 是每台节点上的命令超时，`wait_ms` 控制本次调用等待多久。用 `execution.get` 查父执行的逐台状态，再按已登记的子执行 ID 查退出码和输出。离线、繁忙或未启用命令能力的目标分别报告失败，其他目标继续执行。控制端重启后可查已登记的记录，尚未派发的目标在父执行中显示 `not_started`。
+
+#### TCP 端口转发
+
+由节点管理员登记允许的目标地址并重启节点服务。以下示例允许该节点上监听于 `127.0.0.1:8080` 的服务。
+
+```powershell
+& "$env:ProgramFiles\DbgAtlasNode\dbgatlas.exe" node configure-tunnels --target 127.0.0.1:8080
+Restart-Service DbgAtlasNode
+```
+
+- `environment.tunnel.start` 接受 `environment_id`、目标 `remote_address` 和可选的 `local_port`。控制端在 `127.0.0.1` 监听，省略 `local_port` 时由系统选端口。使用返回的 `local_address` 访问目标服务。每个本地 TCP 连接由节点连接到获准的目标 IP 和端口。
+- `environment.tunnel.list` 查看现有转发、连接数和目标连接失败数。`environment.tunnel.stop` 接受 `tunnel_id`，也可以传 `all: true` 停止全部转发。
+- 节点或控制端重启、撤销节点注册、关闭接入监听，或转发轮询连续失联超过 12 秒时，关闭对应转发。需要重新使用时创建新转发。节点管理员可用 `node configure-tunnels --disable` 清除允许的目标并重启节点。
+
 ### 工作区与调试记录
 
 1. 从已登记项目下拉框选择项目，或输入标准项目根目录。页面默认打开最近活动项目，并支持通过 URL 直接定位。

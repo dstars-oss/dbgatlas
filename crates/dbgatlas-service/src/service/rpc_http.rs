@@ -709,6 +709,7 @@ pub fn run_http_service_until(
             WORKER_SHUTDOWN_TIMEOUT.as_millis()
         ));
     }
+    host.node_gateway.tunnels.reset();
     host.shutdown_workers_gracefully(WORKER_SHUTDOWN_TIMEOUT);
     Ok(())
 }

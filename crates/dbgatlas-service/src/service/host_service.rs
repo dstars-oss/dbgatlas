@@ -224,7 +224,29 @@ impl ServiceHost {
         match spec.route {
             MethodRoute::Workspace => self.workspace_request(name, params.unwrap_or_default()),
             MethodRoute::Service => match name {
-                "environment.list" => self.node_gateway.status(&self.history),
+                "environment.list" => self
+                    .node_gateway
+                    .filtered_status(&self.history, &params.unwrap_or_default()),
+                "environment.exec" | "environment.upload" | "environment.download" => {
+                    let id = params
+                        .as_ref()
+                        .and_then(|v| v["environment_id"].as_str())
+                        .ok_or_else(|| ServiceError::Rpc("environment_id is required".into()))?;
+                    if !self.node_gateway.environment_online(id)?
+                        || !self.node_gateway.environments.is_enabled(id)
+                    {
+                        return Err(ServiceError::Rpc(
+                            "environment is offline or environment operations are disabled".into(),
+                        ));
+                    }
+                    self.submit_environment(name, params)
+                }
+                "environment.exec_many" => self.submit_environment_batch(params),
+                "environment.tunnel.start"
+                | "environment.tunnel.list"
+                | "environment.tunnel.stop" => {
+                    self.environment_tunnel(name, params.unwrap_or_default())
+                }
                 "service.health" => self.service_health(),
                 "service.info" => self.service_info(),
                 "service.update" => self.service_update(params),

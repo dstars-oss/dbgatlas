@@ -1,5 +1,7 @@
 use super::*;
+use crate::environment_protocol as env_wire;
 use crate::node_client::{NodeIdentity, Pairing, TimedSocket};
+use crate::tunnel_transport as tunnel_wire;
 use rcgen::generate_simple_self_signed;
 use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -35,6 +37,9 @@ struct State {
 #[derive(Default)]
 pub(super) struct Gateway {
     pub(super) dumps: super::dump_exchange::Exchange,
+    pub(super) environments: super::host_environment::Exchange,
+    pub(super) batches: super::host_environment_batch::Runs,
+    pub(super) tunnels: super::host_tunnel::Hub,
     config_path: Option<PathBuf>,
     state: Mutex<State>,
     clients: AtomicU64,
@@ -50,6 +55,20 @@ fn now_ms() -> i64 {
 
 fn fingerprint(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(super) fn matches_group_tags(node: &Value, group: Option<&str>, tags: &[String]) -> bool {
+    group.is_none_or(|wanted| {
+        node["group"]
+            .as_str()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+    }) && tags.iter().all(|wanted| {
+        node["tags"].as_array().is_some_and(|actual| {
+            actual
+                .iter()
+                .any(|tag| tag.as_str().is_some_and(|s| s.eq_ignore_ascii_case(wanted)))
+        })
+    })
 }
 
 // Windows DPAPI binds the persisted key to the controller's account. Developer
@@ -200,10 +219,42 @@ impl Gateway {
                 listener.heartbeats.remove(id);
             }
             self.dumps.retire(id);
+            self.tunnels.retire(id);
+            self.environments.retire(id)?;
         }
         Ok(revoked)
     }
     pub(super) fn status(&self, history: &HistoryStore) -> Result<Value, ServiceError> {
+        self.filtered_status(history, &Value::Null)
+    }
+
+    pub(super) fn environment_online(&self, id: &str) -> Result<bool, ServiceError> {
+        let state = self.lock()?;
+        Ok(state
+            .listener
+            .as_ref()
+            .and_then(|listener| listener.heartbeats.get(id))
+            .is_some_and(|seen| seen.elapsed() < Duration::from_secs(30)))
+    }
+
+    pub(super) fn filtered_status(
+        &self,
+        history: &HistoryStore,
+        params: &Value,
+    ) -> Result<Value, ServiceError> {
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct Filter {
+            search: Option<String>,
+            group: Option<String>,
+            tags: Vec<String>,
+            online: Option<bool>,
+        }
+        let filter: Filter = if params.is_null() {
+            Filter::default()
+        } else {
+            serde_json::from_value(params.clone())?
+        };
         let state = self.lock()?;
         let mut nodes = history.remote_environments()?;
         for node in &mut nodes {
@@ -223,9 +274,60 @@ impl Gateway {
                         capabilities.push(crate::dump_protocol::NATIVE_CAPABILITY);
                     }
                 }
+                if self
+                    .environments
+                    .is_enabled(node["environment_id"].as_str().unwrap_or_default())
+                {
+                    capabilities.extend(env_wire::CAPABILITIES);
+                    node["shells"] = json!(["powershell", "cmd"]);
+                }
+                if let Some(targets) = self
+                    .tunnels
+                    .targets(node["environment_id"].as_str().unwrap_or_default())
+                {
+                    capabilities.push(tunnel_wire::CAPABILITY);
+                    node["tunnel_targets"] = json!(targets);
+                }
             }
             node["capabilities"] = json!(capabilities);
+            let metadata = node
+                .as_object_mut()
+                .unwrap()
+                .remove("metadata")
+                .unwrap_or_default();
+            node["alias"] = metadata["alias"]
+                .as_str()
+                .map_or_else(|| node["computer"].clone(), |s| json!(s));
+            node["group"] = metadata["group"].clone();
+            node["tags"] = metadata["tags"]
+                .as_array()
+                .map_or_else(|| json!([]), |tags| json!(tags));
+            node["description"] = metadata["description"].clone();
+            node["os"] = json!("windows");
+            node["authentication"] = json!("node_tls");
         }
+        let search = filter.search.as_deref().map(str::to_lowercase);
+        nodes.retain(|node| {
+            let tags = node["tags"].as_array().unwrap();
+            let searchable = [
+                "environment_id",
+                "alias",
+                "computer",
+                "peer",
+                "group",
+                "description",
+            ]
+            .into_iter()
+            .filter_map(|name| node[name].as_str())
+            .chain(tags.iter().filter_map(Value::as_str));
+            filter.online.is_none_or(|online| node["online"] == online)
+                && matches_group_tags(node, filter.group.as_deref(), &filter.tags)
+                && search.as_ref().is_none_or(|needle| {
+                    searchable
+                        .into_iter()
+                        .any(|s| s.to_lowercase().contains(needle))
+                })
+        });
         Ok(
             json!({"bind":state.listener.as_ref().map(|l| l.config.bind),"error":state.error,"environments":nodes}),
         )
@@ -299,6 +401,7 @@ impl Gateway {
             self.save(history, &c)?;
         }
         state.listener = None;
+        self.tunnels.reset();
         state.error = None;
         state.retry_at = None;
         Ok(json!({"disabled":true}))
@@ -395,6 +498,7 @@ impl Gateway {
     }
 
     pub(super) fn accept(self: &Arc<Self>, history: &HistoryStore, shutdown: &ServiceShutdown) {
+        self.tunnels.tick();
         if self
             .lock()
             .is_ok_and(|s| s.retry_at.is_some_and(|t| Instant::now() >= t))
@@ -442,6 +546,14 @@ impl Gateway {
             &mut stream,
             crate::dump_protocol::MAX_NODE_MESSAGE,
         )?;
+        if request.method == "POST"
+            && matches!(
+                request.path.as_str(),
+                tunnel_wire::POLL_PATH | tunnel_wire::CONNECT_PATH
+            )
+        {
+            return self.serve_tunnel(stream, history, peer, &request);
+        }
         if request.method == "GET" && request.path.starts_with("/node-package/") {
             match self.package(&request.path) {
                 Ok(bytes) => {
@@ -452,6 +564,13 @@ impl Gateway {
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )?,
             }
+        } else if request.method == "POST"
+            && matches!(
+                request.path.as_str(),
+                env_wire::POLL_PATH | env_wire::FILE_PATH
+            )
+        {
+            self.serve_environment(&mut stream, history, peer, &request.path, &request.body)?;
         } else if request.method == "POST" && request.path == "/v1/dumps" {
             let poll: crate::dump_protocol::Poll = serde_json::from_slice(&request.body)?;
             if poll.observations.len() > crate::dump_protocol::MAX_SESSIONS
@@ -506,6 +625,180 @@ impl Gateway {
         stream.flush()?;
         Ok(())
     }
+
+    pub(super) fn start_tunnel(
+        &self,
+        id: String,
+        target: SocketAddr,
+        port: u16,
+    ) -> Result<Value, ServiceError> {
+        let state = self.lock()?;
+        if state.listener.is_none() {
+            return Err(invalid("node listener is disabled"));
+        }
+        self.tunnels.start(id, target, port)
+    }
+
+    fn serve_tunnel(
+        &self,
+        mut stream: StreamOwned<ServerConnection, TimedSocket>,
+        history: &HistoryStore,
+        peer: IpAddr,
+        request: &rpc_http::HttpRequest,
+    ) -> Result<(), ServiceError> {
+        fn finish(
+            mut stream: StreamOwned<ServerConnection, TimedSocket>,
+            status: &str,
+            body: &[u8],
+        ) -> Result<(), ServiceError> {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(body)?;
+            stream.conn.send_close_notify();
+            stream.flush()?;
+            Ok(())
+        }
+        if request.path == tunnel_wire::POLL_PATH {
+            let poll: tunnel_wire::Poll = serde_json::from_slice(&request.body)?;
+            if !self.authenticate(history, peer, &poll.identity)? {
+                return finish(stream, "403 Forbidden", &[]);
+            }
+            let offers = {
+                let state = self.lock()?;
+                state
+                    .listener
+                    .as_ref()
+                    .filter(|listener| {
+                        listener
+                            .heartbeats
+                            .contains_key(&poll.identity.environment_id)
+                    })
+                    .map(|_| self.tunnels.poll(poll))
+                    .transpose()?
+            };
+            return match offers {
+                Some(offers) => finish(stream, "200 OK", &serde_json::to_vec(&offers)?),
+                None => finish(stream, "403 Forbidden", &[]),
+            };
+        }
+        let connect: tunnel_wire::Connect = serde_json::from_slice(&request.body)?;
+        if request.headers.get("upgrade").map(String::as_str) != Some("dbgatlas-tunnel") {
+            return finish(stream, "400 Bad Request", &[]);
+        }
+        if !self.authenticate(history, peer, &connect.identity)? {
+            return finish(stream, "403 Forbidden", &[]);
+        }
+        let pending = {
+            let state = self.lock()?;
+            if state.listener.as_ref().is_none_or(|listener| {
+                !listener
+                    .heartbeats
+                    .contains_key(&connect.identity.environment_id)
+            }) {
+                Err(invalid("node is not active"))
+            } else {
+                self.tunnels.connect(connect)
+            }
+        };
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(_) => return finish(stream, "404 Not Found", &[]),
+        };
+        let super::host_tunnel::Connection { stream: tcp, lease } = pending;
+        stream.write_all(tunnel_wire::UPGRADE)?;
+        stream.flush()?;
+        stream.sock.allow_transfer(Duration::from_secs(4));
+        std::thread::Builder::new()
+            .name("controller-tunnel-stream".into())
+            .spawn(move || {
+                let mut ready = [0];
+                if stream.read_exact(&mut ready).is_err() || ready != [1] {
+                    if !lease.stop.load(Ordering::Relaxed) {
+                        lease.record_failure();
+                    }
+                    return;
+                }
+                let _ = tunnel_wire::relay(
+                    tcp,
+                    stream.sock.into_tcp(),
+                    rustls::Connection::Server(stream.conn),
+                    &lease.stop,
+                );
+            })?;
+        Ok(())
+    }
+
+    fn serve_environment(
+        &self,
+        mut stream: impl Write,
+        history: &HistoryStore,
+        peer: IpAddr,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(), ServiceError> {
+        let authentic = |identity: &NodeIdentity| self.authenticate(history, peer, identity);
+        let response = if path == env_wire::POLL_PATH {
+            let poll: env_wire::Poll = serde_json::from_slice(body)?;
+            if !poll.metadata.valid() || !authentic(&poll.identity)? {
+                None
+            } else {
+                // Serialize selection of work with administrative revocation.
+                let state = self.lock()?;
+                if state
+                    .listener
+                    .as_ref()
+                    .is_some_and(|l| l.heartbeats.contains_key(&poll.identity.environment_id))
+                {
+                    history.save_environment_metadata(
+                        &poll.identity.environment_id,
+                        &serde_json::to_value(&poll.metadata)?,
+                    )?;
+                    Some(serde_json::to_vec(&self.environments.poll(poll)?)?)
+                } else {
+                    None
+                }
+            }
+        } else {
+            let file: env_wire::FileRequest = serde_json::from_slice(body)?;
+            if !authentic(&file.identity)? {
+                None
+            } else {
+                let state = self.lock()?;
+                if state
+                    .listener
+                    .as_ref()
+                    .is_some_and(|l| l.heartbeats.contains_key(&file.identity.environment_id))
+                {
+                    let response = match self.environments.file(file) {
+                        Ok(data) => env_wire::FileResponse { data, error: None },
+                        Err(error) => env_wire::FileResponse {
+                            data: None,
+                            error: Some(error.to_string()),
+                        },
+                    };
+                    Some(serde_json::to_vec(&response)?)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(response) = response {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            )?;
+            stream.write_all(&response)?;
+        } else {
+            stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn write_package(stream: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -526,6 +819,136 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap()
+    }
+
+    #[test]
+    fn environment_batch_limits_concurrency_and_retains_partial_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut host = ServiceHost::with_mock_workers();
+        host.history = HistoryStore::new(temp.path().join("history.sqlite3"));
+        let bind = endpoint();
+        let enroll = |name: &str| {
+            let invite = host.node_gateway.invite(&host.history, bind).unwrap();
+            let ticket = invite["download"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap();
+            let environment_id = host
+                .node_gateway
+                .lock()
+                .unwrap()
+                .listener
+                .as_ref()
+                .unwrap()
+                .invites[ticket]
+                .1
+                .environment_id
+                .clone();
+            let identity = NodeIdentity {
+                environment_id,
+                ticket: ticket.into(),
+                key: uuid::Uuid::new_v4().to_string(),
+                computer: name.into(),
+                version: "test".into(),
+            };
+            assert!(
+                host.node_gateway
+                    .authenticate(&host.history, bind.ip(), &identity)
+                    .unwrap()
+            );
+            identity
+        };
+        let a = enroll("A");
+        let b = enroll("B");
+        let c = enroll("C");
+        let offline = enroll("Offline");
+        host.node_gateway
+            .lock()
+            .unwrap()
+            .listener
+            .as_mut()
+            .unwrap()
+            .heartbeats
+            .remove(&offline.environment_id);
+        let generation = uuid::Uuid::new_v4();
+        let poll = |node: &NodeIdentity, receipt| {
+            host.node_gateway
+                .environments
+                .poll(env_wire::Poll {
+                    identity: node.clone(),
+                    instance: generation,
+                    metadata: Default::default(),
+                    receipt,
+                })
+                .unwrap()
+                .request
+        };
+        for node in [&a, &b, &c] {
+            assert!(poll(node, None).is_none());
+        }
+        let batch = host.submit_environment_batch(Some(json!({
+            "project_root":temp.path().join("project"),"command":"Write-Output batch",
+            "aliases":["A","B","C","Offline"],"environment_ids":[a.environment_id],"max_parallel":2
+        }))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let receive = |node: &NodeIdentity| loop {
+            if let Some(request) = poll(node, None) {
+                break request.id;
+            }
+            assert!(Instant::now() < deadline, "child was not dispatched");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let aid = receive(&a);
+        let bid = receive(&b);
+        assert!(poll(&c, None).is_none());
+        let finish = |node: &NodeIdentity, id: OperationRef| {
+            assert!(
+                poll(
+                    node,
+                    Some(env_wire::Receipt {
+                        id,
+                        outcome: env_wire::Outcome::Exec {
+                            exit_code: 0,
+                            timed_out: false,
+                            stdout: "batch".into(),
+                            stderr: String::new(),
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                        }
+                    })
+                )
+                .is_none()
+            );
+        };
+        finish(&a, aid.clone());
+        let cid = receive(&c);
+        finish(&b, bid);
+        finish(&c, cid);
+        let id = batch["execution_id"].clone();
+        let result = host
+            .execution_get(Some(json!({"execution_id":id,"wait_ms":3000})))
+            .unwrap();
+        assert_eq!(result["summary"], "3/4 environments succeeded");
+        assert_eq!(result["result"]["targets"][3]["status"], "failed");
+        assert_eq!(
+            result["result"]["targets"][3]["summary"],
+            "json-rpc error: environment is offline"
+        );
+        let child = host
+            .execution_get(Some(json!({"execution_id":aid})))
+            .unwrap();
+        assert_eq!(child["parent_execution_id"], id);
+        assert_eq!(child["result"]["stdout"], "batch");
+        let mut restarted = ServiceHost::with_mock_workers();
+        restarted.history = host.history.clone();
+        assert_eq!(
+            restarted
+                .execution_get(Some(json!({"execution_id":id})))
+                .unwrap(),
+            result
+        );
     }
 
     #[test]

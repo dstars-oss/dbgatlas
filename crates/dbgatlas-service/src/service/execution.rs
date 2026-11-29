@@ -935,6 +935,9 @@ impl ServiceHost {
         loop {
             let value = match self.execution_value(&id) {
                 Err(ServiceError::OperationNotFound(_)) => {
+                    if let Some(value) = self.environment_execution_get(&params)? {
+                        return Ok(value);
+                    }
                     return match super::dump_receipt::Archived::find(&self.history, &id) {
                         Ok(receipt) => Ok(receipt.value()),
                         Err(ServiceError::OperationNotFound(_)) => {

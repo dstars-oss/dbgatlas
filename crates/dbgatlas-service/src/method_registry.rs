@@ -96,8 +96,43 @@ fn registered_method_descriptors() -> Vec<Value> {
     let mut tools = vec![
         mcp_tool(
             "environment.list",
-            "List enrolled Windows nodes, their heartbeat status, and the node listener.",
-            json!({"type":"object","properties":{}}),
+            "List enrolled Windows nodes and capabilities, including offline nodes. Search by alias, hostname, ID, group, tags or description.",
+            json!({"type":"object","properties":{"search":{"type":"string"},"group":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"online":{"type":"boolean"}}}),
+        ),
+        mcp_tool(
+            "environment.exec",
+            "Submit one noninteractive shell command to an enabled Windows node. Use execution.get with the returned ID for exit code, stdout and stderr. Never resubmit to recover a result.",
+            json!({"type":"object","properties":{"project_root":{"type":"string","description":"Absolute controller project path"},"environment_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":30000},"command":{"type":"string"},"shell":{"enum":["powershell","cmd"],"default":"powershell"},"cwd":{"type":"string","description":"Node-local working directory. Defaults to the node inputs directory."},"timeout_ms":{"type":"integer","minimum":1,"maximum":1800000}},"required":["project_root","environment_id","command"]}),
+        ),
+        mcp_tool(
+            "environment.upload",
+            "Upload one controller file to the node inputs directory. Use execution.get with the returned execution ID to confirm size and SHA-256.",
+            json!({"type":"object","properties":{"project_root":{"type":"string"},"environment_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":30000},"local_path":{"type":"string","description":"Absolute controller source path"},"remote_path":{"type":"string","description":"Destination relative to the node inputs directory"}},"required":["project_root","environment_id","local_path","remote_path"]}),
+        ),
+        mcp_tool(
+            "environment.exec_many",
+            "Run one command on a fixed selection of enrolled Windows nodes, with bounded concurrency and a deadline per node. Observe the batch and then its child execution IDs with execution.get. A failed target does not retry or stop other targets.",
+            json!({"type":"object","properties":{"project_root":{"type":"string"},"command":{"type":"string"},"shell":{"enum":["powershell","cmd"]},"cwd":{"type":"string"},"environment_ids":{"type":"array","items":{"type":"string"},"maxItems":64},"aliases":{"type":"array","items":{"type":"string"},"maxItems":64},"group":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"maxItems":32},"max_parallel":{"type":"integer","minimum":1,"maximum":16},"timeout_ms":{"type":"integer","minimum":1,"maximum":1800000},"wait_ms":{"type":"integer","minimum":0,"maximum":30000}},"required":["project_root","command"]}),
+        ),
+        mcp_tool(
+            "environment.tunnel.start",
+            "Open a controller loopback TCP listener forwarding through an enrolled node to one IP:port allowed by that node's administrator. Returns the local address and tunnel ID. TCP connects to the destination when a client uses the listener.",
+            json!({"type":"object","properties":{"environment_id":{"type":"string"},"remote_address":{"type":"string"},"local_port":{"type":"integer","minimum":0,"maximum":65535}},"required":["environment_id","remote_address"]}),
+        ),
+        mcp_tool(
+            "environment.tunnel.list",
+            "List active loopback TCP tunnels and connection counts. Optionally filter by environment ID.",
+            json!({"type":"object","properties":{"environment_id":{"type":"string"}}}),
+        ),
+        mcp_tool(
+            "environment.tunnel.stop",
+            "Stop a tunnel and its active connections, or stop every tunnel with all=true.",
+            json!({"type":"object","properties":{"tunnel_id":{"type":"string"},"all":{"type":"boolean"}},"oneOf":[{"required":["tunnel_id"]},{"required":["all"],"properties":{"all":{"const":true}}}]}),
+        ),
+        mcp_tool(
+            "environment.download",
+            "Download one node file to an unused controller path or register it as a workspace artifact. Use execution.get to confirm completion.",
+            json!({"type":"object","properties":{"project_root":{"type":"string"},"environment_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":30000},"local_path":{"type":"string","description":"Absolute controller destination path"},"remote_path":{"type":"string","description":"Source relative to the node inputs directory"},"as_artifact":{"type":"boolean"}},"required":["project_root","environment_id","remote_path"],"oneOf":[{"required":["local_path"]},{"required":["as_artifact"],"properties":{"as_artifact":{"const":true}}}]}),
         ),
         mcp_tool(
             "history.query",
