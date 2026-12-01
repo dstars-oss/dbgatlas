@@ -34,6 +34,12 @@ pub enum DbgEngError {
     NonUtf8RuntimePath,
     #[error("DbgEng runtime candidates failed: {0}")]
     RuntimeCandidatesFailed(String),
+    #[error("{source} (DbgEng runtime: {})", directory.display())]
+    SessionOpen {
+        directory: std::path::PathBuf,
+        #[source]
+        source: Box<DbgEngError>,
+    },
     #[error("KDNET key file must contain four dot-separated base-36 numbers")]
     InvalidKdnetKey,
     #[error("could not read KDNET key file: {0}")]
@@ -253,7 +259,7 @@ impl DbgEngSession {
     ) -> Result<Self, DbgEngError> {
         use std::os::windows::io::AsRawHandle;
         let path = path_to_cstring(path)?;
-        let open = || {
+        open_with_runtime_candidates(dbgeng_dirs, || {
             let mut handle = std::ptr::null_mut();
             let status = unsafe {
                 match file {
@@ -268,27 +274,7 @@ impl DbgEngSession {
                 }
             };
             session_from_status(handle, status)
-        };
-        if dbgeng_dirs.is_empty() {
-            load_runtime(None)?;
-            return open();
-        }
-
-        let mut errors = Vec::new();
-        for dbgeng_dir in dbgeng_dirs {
-            match load_runtime(Some(dbgeng_dir.as_path())) {
-                Ok(()) => {
-                    return open().map_err(|error| {
-                        DbgEngError::RuntimeCandidatesFailed(format!(
-                            "{}: {error}",
-                            dbgeng_dir.display()
-                        ))
-                    });
-                }
-                Err(error) => errors.push(format!("{}: {error}", dbgeng_dir.display())),
-            }
-        }
-        Err(DbgEngError::RuntimeCandidatesFailed(errors.join("; ")))
+        })
     }
 
     #[cfg(not(windows))]
@@ -347,8 +333,7 @@ impl DbgEngSession {
         if pid == 0 {
             return Err(DbgEngError::InvalidPid);
         }
-        if dbgeng_dirs.is_empty() {
-            load_runtime(None)?;
+        open_with_runtime_candidates(dbgeng_dirs, || {
             let mut handle = std::ptr::null_mut();
             let status = unsafe {
                 dbgatlas_dbgeng_sys::da_dbgeng_session_attach_process_mode(
@@ -357,32 +342,8 @@ impl DbgEngSession {
                     &mut handle,
                 )
             };
-            return session_from_status(handle, status);
-        }
-
-        let mut errors = Vec::new();
-        for dbgeng_dir in dbgeng_dirs {
-            match load_runtime(Some(dbgeng_dir.as_path())) {
-                Ok(()) => {
-                    let mut handle = std::ptr::null_mut();
-                    let status = unsafe {
-                        dbgatlas_dbgeng_sys::da_dbgeng_session_attach_process_mode(
-                            pid,
-                            u32::from(invasive),
-                            &mut handle,
-                        )
-                    };
-                    return session_from_status(handle, status).map_err(|error| {
-                        DbgEngError::RuntimeCandidatesFailed(format!(
-                            "{}: {error}",
-                            dbgeng_dir.display()
-                        ))
-                    });
-                }
-                Err(error) => errors.push(format!("{}: {error}", dbgeng_dir.display())),
-            }
-        }
-        Err(DbgEngError::RuntimeCandidatesFailed(errors.join("; ")))
+            session_from_status(handle, status)
+        })
     }
 
     #[cfg(not(windows))]
@@ -433,8 +394,7 @@ impl DbgEngSession {
         let executable = executable.as_ref();
         let command_line = launch_command_line(executable, args)?;
         let command_line = std::ffi::CString::new(command_line)?;
-        if dbgeng_dirs.is_empty() {
-            load_runtime(None)?;
+        open_with_runtime_candidates(dbgeng_dirs, || {
             let mut handle = std::ptr::null_mut();
             let status = unsafe {
                 dbgatlas_dbgeng_sys::da_dbgeng_session_launch_process(
@@ -442,31 +402,8 @@ impl DbgEngSession {
                     &mut handle,
                 )
             };
-            return session_from_status(handle, status);
-        }
-
-        let mut errors = Vec::new();
-        for dbgeng_dir in dbgeng_dirs {
-            match load_runtime(Some(dbgeng_dir.as_path())) {
-                Ok(()) => {
-                    let mut handle = std::ptr::null_mut();
-                    let status = unsafe {
-                        dbgatlas_dbgeng_sys::da_dbgeng_session_launch_process(
-                            command_line.as_ptr(),
-                            &mut handle,
-                        )
-                    };
-                    return session_from_status(handle, status).map_err(|error| {
-                        DbgEngError::RuntimeCandidatesFailed(format!(
-                            "{}: {error}",
-                            dbgeng_dir.display()
-                        ))
-                    });
-                }
-                Err(error) => errors.push(format!("{}: {error}", dbgeng_dir.display())),
-            }
-        }
-        Err(DbgEngError::RuntimeCandidatesFailed(errors.join("; ")))
+            session_from_status(handle, status)
+        })
     }
 
     #[cfg(not(windows))]
@@ -816,6 +753,31 @@ fn release_view(owner: *mut std::ffi::c_void) {
     if !owner.is_null() {
         unsafe { dbgatlas_dbgeng_sys::da_dbgeng_release_view(owner) };
     }
+}
+
+#[cfg(windows)]
+fn open_with_runtime_candidates(
+    directories: &[std::path::PathBuf],
+    open: impl FnOnce() -> Result<DbgEngSession, DbgEngError>,
+) -> Result<DbgEngSession, DbgEngError> {
+    if directories.is_empty() {
+        load_runtime(None)?;
+        return open();
+    }
+
+    let mut errors = Vec::new();
+    for directory in directories {
+        match load_runtime(Some(directory)) {
+            Ok(()) => {
+                return open().map_err(|source| DbgEngError::SessionOpen {
+                    directory: directory.clone(),
+                    source: Box::new(source),
+                });
+            }
+            Err(error) => errors.push(format!("{}: {error}", directory.display())),
+        }
+    }
+    Err(DbgEngError::RuntimeCandidatesFailed(errors.join("; ")))
 }
 
 #[cfg(windows)]

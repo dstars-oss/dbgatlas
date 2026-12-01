@@ -162,6 +162,35 @@ fn debug_session_create_access_denied_suggests_active_user_override() {
 }
 
 #[test]
+fn attach_access_denied_preserves_hresult_without_identity_hint() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = ServiceHost::new(Arc::new(AccessDeniedStartSupervisor));
+    let response = host.handle_rpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(json!(1)),
+        method: "debug.session.create".to_string(),
+        params: Some(json!({
+            "project_root": temp.path(),
+            "target": { "kind": "attach", "pid": 7920, "mode": "invasive" }
+        })),
+    });
+    let message = response.error.unwrap().message;
+    assert!(message.contains("0x80070005"), "{message}");
+    assert!(!message.contains("active_interactive_user"), "{message}");
+}
+
+#[test]
+fn node_access_denied_omits_local_identity_hint_even_for_file_targets() {
+    let scratch = Arc::new(tempfile::tempdir().unwrap());
+    let mut host = ServiceHost::new(Arc::new(AccessDeniedStartSupervisor));
+    host.node_scratch = Some(scratch.clone());
+    let response = create_debug_session(&host, scratch.path());
+    let message = response.error.unwrap().message;
+    assert!(message.contains("0x80070005"), "{message}");
+    assert!(!message.contains("active_interactive_user"), "{message}");
+}
+
+#[test]
 fn file_session_create_auto_retries_active_user_on_access_denied() {
     let temp = tempfile::tempdir().unwrap();
     let supervisor = Arc::new(AccessDeniedThenActiveSupervisor {

@@ -586,8 +586,12 @@ int32_t create_session(std::unique_ptr<DbgEngSession>& session) {
     return query_session_interfaces(*session);
 }
 
-int32_t wait_for_initial_event(DbgEngSession& session, const char* operation) {
-    HRESULT hr = session.control->WaitForEvent(0, 30'000);
+int32_t wait_for_initial_event(DbgEngSession& session, const char* operation, ULONG timeout_ms = 30'000) {
+    const HRESULT hr = session.control->WaitForEvent(0, timeout_ms);
+    if (hr == S_FALSE) {
+        return fail(DA_DBGENG_ERR_INTERNAL, std::string(operation) + " timed out after " +
+            std::to_string(timeout_ms) + " ms (S_FALSE, HRESULT 0x00000001)");
+    }
     if (hr != S_OK) {
         return fail_hr(operation, hr);
     }
@@ -1103,7 +1107,8 @@ DA_DBGENG_EXPORT int32_t da_dbgeng_session_attach_process_mode(
             const HRESULT options_hr = session->client->AddProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT);
             if (FAILED(options_hr)) { return fail_hr("AddProcessOptions(detach on exit)", options_hr); }
         } else {
-            (void)session->control->WaitForEvent(0, 1'000);
+            status = wait_for_initial_event(*session, "IDebugControl::WaitForEvent(noninvasive attach)", 1'000);
+            if (status != DA_DBGENG_OK) { return status; }
         }
         *out_handle = reinterpret_cast<DA_DbgEngSessionHandle*>(session.release());
         g_last_error.clear();

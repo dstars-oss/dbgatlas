@@ -529,7 +529,9 @@ impl ServiceHost {
             failures: vec![],
             uncleaned_worker: None,
         };
-        let hint_identity = self.node_scratch.is_none().then_some(failure_identity);
+        let can_suggest_active_user = self.node_scratch.is_none()
+            && debug_target_can_need_active_interactive_user(&request.target);
+        let hint_identity = can_suggest_active_user.then_some(failure_identity);
         for dbgeng_dirs in
             debug_worker_dbgeng_attempts(&request.target, &self.capabilities.dbgeng_dirs)
         {
