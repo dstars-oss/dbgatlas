@@ -1,11 +1,11 @@
+# Build & installer artifacts
 /target/
 /build/
-/scratch-workspace/
-/temp/*
-!/temp/.gitkeep
 /.wix/
-/.codex/
-/.claude/
-/docs/superpowers/
 *.pdb
 *.ilk
+
+# Local scratch & agent configs
+/temp/
+/.agents/
+/.codex/
