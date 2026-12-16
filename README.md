@@ -12,14 +12,14 @@ The controller indexes sessions, executions, and artifacts in SQLite and stores 
 
 [Editable draw.io diagram](docs/runtime-architecture.drawio) · [Architecture specification](docs/architecture.md)
 
-## Validated capabilities
+## Capabilities
 
-| Debugger environment | What you can do | Validation |
+| Debugger environment | What you can do | Documentation |
 | --- | --- | --- |
-| Local Windows | Analyze user-mode dumps, launch or attach to processes, and debug a second Windows host's kernel over KDNET. Capture ETW events, record with TTD, and trace a replay back to its recording. | [User mode](docs/iteration-7-user-mode-validation.md) · [KDNET](docs/iteration-7-kernel-validation.md) · [ETW and TTD](docs/iteration-6-local-validation.md) · [Replay provenance](docs/iteration-10-validation.md) |
-| Windows node, default installation | Inspect a minidump with five read-only commands. Use `r` for registers, `r rip` for the x64 instruction pointer, `k` for the stack, `lm` for modules, and `~` for threads. | [Node diagnostics and reconnect](docs/iteration-6-node-validation.md) |
-| Windows node with `--native-debug` | Run native DbgEng commands on a dump, or launch or attach to a process on the node. Set breakpoints, step, continue, and interrupt. After a disconnect, check the original execution ID for the result. | [Local and remote user-mode debugging](docs/iteration-7-user-mode-validation.md) |
-| Local Linux | Launch or attach to one user-mode process in GDB's all-stop mode. Set breakpoints, continue, interrupt, and inspect the stack and memory. | [CentOS 7.9 x86_64 with GDB 10.2](docs/iteration-9-validation.md) |
+| Local Windows | Analyze user-mode dumps, launch or attach to processes, and debug a second Windows host's kernel over KDNET. Capture ETW events, record with TTD, and trace a replay back to its recording. | [Architecture](docs/architecture.md) · [Recording](docs/recording-model.md) · [Workspace](docs/workspace-model.md) |
+| Windows node, default installation | Inspect a minidump with five read-only commands (`r`, `r rip`, `k`, `lm`, `~`). With opt-in node operations, run single or batch commands, transfer files, and forward loopback TCP ports. | [Remote nodes](docs/remote-nodes.md) |
+| Windows node with `--native-debug` | Run native DbgEng commands on a dump, or launch or attach to a process on the node. Set breakpoints, step, continue, and interrupt. After a disconnect, check the original execution ID for the result. | [Remote nodes](docs/remote-nodes.md#在已注册节点上调试-windows-用户态) |
+| Local Linux | Launch or attach to one user-mode process in GDB's all-stop mode. Set breakpoints, continue, interrupt, and inspect the stack and memory. | [Linux GDB guide](docs/gdb-backend.md) |
 
 ## Run a Windows dump session
 
@@ -47,7 +47,7 @@ $project = 'C:\Analysis\case-01'
 $open = & $dbg session open --project-root $project --file 'C:\Dumps\crash.dmp' --wait-ms 30000 | ConvertFrom-Json
 ```
 
-**Remote.** On the controller, open the [remote environments page](http://127.0.0.1:7332/nodes) and generate a node package for an address the node can reach. On the node, extract it, run `Install.cmd` as administrator, and place `crash.dmp` in `%ProgramFiles%\DbgAtlasNode\inputs\`. Once the page shows the node online with dump diagnostics available, copy its environment ID. Run the following on the controller. The project path belongs to the controller and the filename belongs to the node. [Node setup](docs/management-ui.md)
+**Remote.** On the controller, open the [remote environments page](http://127.0.0.1:7332/nodes) and generate a node package for an address the node can reach. On the node, extract it, run `Install.cmd` as administrator, and place `crash.dmp` in `%ProgramFiles%\DbgAtlasNode\inputs\`. Once the page shows the node online with dump diagnostics available, copy its environment ID. Run the following on the controller. The project path belongs to the controller and the filename belongs to the node. [Node setup](docs/remote-nodes.md)
 
 ```powershell
 $project = 'C:\Analysis\case-01'
@@ -82,7 +82,7 @@ For native user-mode debugging, run `.\dbgatlas.exe node install --native-debug`
 $open = & $dbg session open --project-root $project --environment-id $node --attach 1234 --attach-mode invasive --wait-ms 30000 | ConvertFrom-Json
 ```
 
-To launch a new process, use `--launch` with the absolute executable path on the node. Symbols also resolve on the debugger host. [Windows node setup](docs/management-ui.md#在已注册节点上调试-windows-用户态)
+To launch a new process, use `--launch` with the absolute executable path on the node. Symbols also resolve on the debugger host. [Windows node setup](docs/remote-nodes.md#在已注册节点上调试-windows-用户态)
 
 ## Debug a local Linux process
 
@@ -102,7 +102,7 @@ On Windows, `recording.ttd` returns a registered artifact for the `.run` file. U
 2. Call `history.query` with `action="provenance"` and the replay's `session_id`. The entry for the trace in `input_artifacts` identifies the recording session and the execution that produced the file.
 3. Take the `artifact_id` from the trace's `recording_metadata` list and pass it to `history.query` with `action="output"`. The returned `recording.json` contains the target, capture options, timestamps, and warnings.
 
-The recording history and metadata remain readable after the replay closes and the service restarts. [Workspace model](docs/workspace-model.md#从回放查录制) · [TTD replay validation](docs/iteration-10-validation.md)
+The recording history and metadata remain readable after the replay closes and the service restarts. [Workspace model](docs/workspace-model.md#从回放查录制)
 
 ## Connect an AI client
 
@@ -124,6 +124,19 @@ cargo test --workspace
 
 The release payload is written to `target\release\`. An installed controller can load it through `service.update` with `source_dir` set to the absolute payload path and `restart` set to `true`.
 
-- [Execution contract](docs/execution-interaction.md) covers waits, cancellation, target interruption, and output cursors.
-- [Workspace model](docs/workspace-model.md) explains the SQLite catalog and the files under `<project_root>/dbgatlas/`. Raw debugger output lives in `artifacts/` and analysis notes live in `analysis/`.
-- [Current implementation](docs/roadmap.md) and [development plan](PLAN.md) track available capabilities, validation, and upcoming work.
+## Documentation
+
+- [Architecture specification](docs/architecture.md): system layers, three-location model, and crate boundaries.
+- [Environment and session model](docs/environment-session-model.md): environment/target/session identity, state dimensions, and KDNET rules.
+- [Execution contract](docs/execution-interaction.md): `session.*` and `execution.*` APIs, waits, cancellation, interruption, output cursors, and MCP protocol.
+- [Worker model](docs/worker-model.md): per-session workers, IPC transport, process ownership, and cleanup.
+- [Adapter model](docs/adapter-model.md): backend and transport boundaries.
+- [Workspace model](docs/workspace-model.md): SQLite catalog, cross-session history, replay provenance, and `<project_root>/dbgatlas/` layout.
+- [Runtime model](docs/runtime-model.md): Windows service runtime resolution, worker identities, and local kernel queries.
+- [Recording model](docs/recording-model.md): ETW and TTD recording lifecycle and artifacts.
+- [Remote nodes](docs/remote-nodes.md): Windows node enrollment, remote debugging, node operations, batch execution, and TCP forwarding.
+- [Management UI](docs/management-ui.md): local web UI (`127.0.0.1:7332`) for browsing projects, sessions, and outputs.
+- [Installation and MCP configuration](docs/install-configuration.md): Windows MSI/service installation and MCP client setup.
+- [Linux GDB guide](docs/gdb-backend.md): local Linux GDB/MI backend setup and boundaries.
+- [Native FFI](docs/native-ffi.md): C ABI contracts for Windows native adapters.
+- [Roadmap](docs/roadmap.md): current capability baseline and future directions.

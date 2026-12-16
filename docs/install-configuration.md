@@ -4,32 +4,32 @@
 
 ## 适用范围
 
-- 操作系统：Windows x64。
+- 操作系统：Windows x64（Linux 本机部署见[Linux GDB 后端](gdb-backend.md)）。
 - 安装形态：MSI 安装包，或从 `target\release` payload 注册 Windows service。
 - 默认安装根：`%ProgramFiles%\DbgAtlas`。
 - 默认监听地址：`127.0.0.1:7331`。
-- 独立管理页面默认监听 `127.0.0.1:7332`，浏览器访问 `http://localhost:7332/`；配置与关闭方式见[管理页面说明](management-ui.md)。
+- 独立管理页面默认监听 `127.0.0.1:7332`，浏览器访问 `http://localhost:7332/`；配置与关闭方式见[本机管理页面](management-ui.md)。
 - 服务启动类型：自动启动（`AUTO_START`），Windows 启动时由 SCM 启动，不依赖用户登录。MSI、安装脚本和 `service install --force` 均设置此默认值。
 - HTTP endpoint：
   - JSON-RPC：`http://127.0.0.1:7331/rpc`
   - MCP：`http://127.0.0.1:7331/mcp`
 - 访问方式：无需认证，信任本机调用者；保留 loopback bind 和浏览器 `Origin` 校验。
 
-DbgAtlas service 只允许 loopback bind。安装态服务以 LocalSystem 运行，本机调用者可以使用调试、录制和服务更新能力；此配置不提供本机用户或进程隔离。
+DbgAtlas service 只允许 loopback bind。安装态服务以 `LocalSystem` 运行，本机调用者可以使用调试、录制和服务更新能力；此配置不提供本机用户或进程隔离。
 
 ## 安装
 
-使用当前仓库构建出的 MSI：
+使用当前仓库构建出的 MSI（当前版本 `0.4.0`，文件名形如 `DbgAtlas-<version>-x64.msi`）：
 
 ```powershell
 .\script\build-msi.ps1
-msiexec.exe /i .\target\installer\DbgAtlas-0.3.0-x64.msi
+msiexec.exe /i .\target\installer\DbgAtlas-<version>-x64.msi
 ```
 
 静默安装示例：
 
 ```powershell
-msiexec.exe /i .\target\installer\DbgAtlas-0.3.0-x64.msi /qn /norestart
+msiexec.exe /i .\target\installer\DbgAtlas-<version>-x64.msi /qn /norestart
 ```
 
 安装完成后检查服务：
@@ -187,7 +187,9 @@ Get-ChildItem "$env:ProgramFiles\DbgAtlas\var\log" -Filter "service-*.log" |
 
 ## 参考
 
-- [DbgAtlas runtime model](runtime-model.md)
+- [运行时模型](runtime-model.md)
+- [本机管理页面](management-ui.md)
+- [Windows 远端节点](remote-nodes.md)
 - [Codex MCP](https://developers.openai.com/codex/mcp)
 - [Codex config basics](https://developers.openai.com/codex/config-basic)
 - [Claude Code MCP](https://code.claude.com/docs/en/mcp)

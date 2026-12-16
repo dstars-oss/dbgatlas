@@ -1,6 +1,6 @@
 # DbgAtlas WiX Installer
 
-This directory contains the first WiX source for a DbgAtlas MSI.
+This directory contains the WiX source for the DbgAtlas Windows x64 MSI.
 
 Expected variables:
 

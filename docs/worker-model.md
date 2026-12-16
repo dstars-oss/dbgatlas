@@ -1,73 +1,73 @@
 # 专用工作进程与生命周期
 
-本文定义迭代 2 的进程契约；业务资源见[会话与操作模型](environment-session-model.md)，当前验收见[迭代 2 验证记录](iteration-2-validation.md)。
+本文定义 DbgAtlas 专用工作进程的执行结构、本机 IPC 与存活监控、进程所有权与清理规则、录制资源回收，以及 Windows 远端节点上的 worker 监管机制。业务资源与状态语义见[环境与会话模型](environment-session-model.md)，原生执行与控制通道见[原生执行与可靠交互](execution-interaction.md)，远端节点部署与操作见[Windows 远端节点](remote-nodes.md)。
 
 ## 执行结构
 
 ```mermaid
 flowchart TB
-  CLIENT[CLI / RPC / MCP] --> SERVICE[控制服务：会话、操作、准入、最终产物登记]
+  CLIENT[CLI / RPC / MCP] --> SERVICE[控制服务：会话、执行协调、准入、产物登记]
   SERVICE --> DEBUG[debug 会话专用 worker]
   SERVICE --> ETW[ETW 会话专用 worker]
   SERVICE --> TTD[TTD 录制会话专用 worker]
-  DEBUG --> ENGINE[DbgEng / Dump / TTD 回放]
+  SERVICE --> GDB[Linux GDB 会话子进程]
+  DEBUG --> ENGINE[DbgEng / Dump / TTD 回放 / KDNET]
   ETW --> COLLECT[ETW controller、native session、实时消费]
-  TTD --> RECORDER[身份 helper / recorder / stop helper]
+  TTD --> RECORDER[身份 helper / TTD.exe / stop helper]
 ```
 
-活动会话与主 worker 一对一固定绑定。辅助进程不成为新的主 worker。一个 worker 退出后不能通过替换进程延续原会话；历史仍可查询。DbgEng、ETW 和 TTD 录制复用同一 worker 二进制和 v9 JSONL 消息。
+活动会话与主 worker（或 Linux 上的 GDB 子进程）一对一固定绑定。辅助进程（如 TTD recorder、身份 helper、清理 helper）不成为新的主 worker。worker 退出后不得通过透明重启或替换进程延续原会话；重新调试须创建新会话，历史记录继续可查。Windows 侧的 DbgEng、ETW 与 TTD 录制复用同一 `dbgatlas-worker.exe` 二进制与 v10 JSONL 消息协议。
 
-控制服务保存公共会话摘要和本机运行注册表，负责并发准入、操作记录与工作区最终产物登记。执行侧解析工具路径、持有 native 对象、执行后端动作并返回受控输出声明。公共模型不保存句柄、token 或管道。
+控制服务持有公共会话摘要、并发准入控制、Execution 记账和中心 SQLite 持久化；执行侧负责解析本环境工具路径、持有 native 对象、执行后端动作并产出受控文件与事件。原生句柄、Windows token 和进程管道不进入公共模型。
 
-## 本机通信
+## 本机 worker 通信与存活监控
 
-控制服务为每个 worker 在 `127.0.0.1` 上分配三个 TCP 临时端口，分别用于命令/响应/事件、中断/取消和存活监控，并以启动参数将端口和服务 PID 交给 worker。双方根据 Windows 已建立 TCP 连接的两端地址与端口核对对端 PID，worker 同时核对服务发送的协议版本。连接建立后释放各监听 socket。
+在 Windows 上，控制服务（或远端节点服务）为每个 `dbgatlas-worker.exe` 在 `127.0.0.1` 上分配三个临时 TCP 端口，分别用于：
 
-存活连接由本机 worker watchdog 监督。启动参数和握手由同批发布的 `dbgatlas.exe` 与 `dbgatlas-worker.exe` 共同提供。远端节点接入时，由执行节点在本机监管 worker 和持有执行结果，控制端与节点之间的断线、重连和结果核对使用独立的远端连接。
+1. **业务通道**：单 writer、单 reader 全双工 JSONL 帧通道，传输命令请求、状态响应和带序号的会话事件。
+2. **控制通道**：独立投递带运行代次的 `session.interrupt` 和按 `execution_id` 定位的 `execution.cancel`，不争用业务请求锁，不被大量输出背压阻塞。
+3. **存活通道**：由本机 worker watchdog 持续监督心跳与连接健康。
 
-在远端用户态会话中，节点沿用控制端分配的会话和执行 ID。节点受理命令后继续轮询，取消和目标中断可在命令完成前到达。控制端把回执保存到工作区再确认收取。暂时写不进去时，节点保留该回执，同时处理其他请求。节点实例更换后，已交付且没有确认结果的执行记为 `unknown`，由客户端按原 ID 查询。
+启动参数将端口与服务 PID 传递给 worker；连接建立后双方通过 Windows 已建立 TCP 连接的四元组核对对端 PID，worker 同时核对协议版本（v10），握手完成后释放临时监听 socket。启动参数与握手由同批发布的 `dbgatlas.exe` 与 `dbgatlas-worker.exe` 协同保证。
 
-## 所有权和处置
+在 Linux 上，控制服务为每个 GDB 会话直接启动独立 GDB 子进程，通过原生 GDB/MI 异步协议通信；前台中断未回应时可向该子进程发送 `SIGINT`。详见[Linux GDB 后端](gdb-backend.md)。
 
-| 对象 | 正常关闭 | 异常清理 |
+## 所有权与处置策略
+
+| 对象 | 正常关闭（`session.close`） | 异常清理（`session.kill` / watchdog / 服务退出收尾） |
 | --- | --- | --- |
-| 专用 worker | 完成 detach/录制停止及输出后退出，并确认进程结束 | 结束已登记的确切进程实例 |
-| 自启目标 | 保留目标，解除控制并释放异常清理归属 | 允许终止已确认属于本会话创建的实例 |
-| 附加目标 | detach 或停止采集，保留目标 | 不主动终止 |
-| recorder / helper | 等待完成，回收工具进程 | 结束已确认归属的工具实例 |
-| 既有调试器 | 本轮没有接入能力 | 不受管资源不可误杀 |
-| 输出与历史 | 保留 | 保留部分输出，明确完整性未知 |
+| 专用 worker / GDB 子进程 | 完成 detach 或录制停止、输出收尾后退出并确认进程结束 | 终止已登记的确切进程实例 |
+| 会话自启目标（launch） | 保留目标，解除调试控制并释放异常清理归属 | 允许终止已核对确属本会话创建的进程实例 |
+| 外部附加目标（attach） | detach 或停止采集，保留目标 | 严禁主动终止 |
+| recorder / 身份 helper | 等待完成并回收工具进程 | 终止已确认归属的工具实例 |
+| 外部未纳管进程 | 不干预 | 不可误杀 |
+| 输出与历史 | 保留完整输出与记录 | 保留已有部分输出，明确标记完整性未知 |
 
-正常关闭失败不能静默降级为终止目标。调用方可以显式强制结束；服务正常退出在限定关闭期限后可以转入异常清理。failed 会话仍可能持有资源，必须允许继续清理。
+核心安全不变量：
 
-本机 owned-processes.json 与 helper 子清单分别登记工具/目标进程及创建时间。终止时在同一个已打开句柄上核对创建时间，PID 被复用时不能终止替代实例。正常释放的目标从清单移除。无法确认身份时保留清理未完成的诊断。
+- **禁止静默降级**：正常关闭失败绝不静默降级为终止目标进程；服务正常退出时在限定收尾期限后才可转入异常清理。`failed` 会话仍可能持有未释放资源，必须允许继续清理。
+- **句柄与创建时间核对**：本机 `owned-processes.json` 与 helper 子清单分别登记自建工具及目标进程的 PID 与 Windows FILETIME 创建时间。终止前必须在同一已打开句柄上再次核对创建时间，PID 被系统复用时绝不误杀新进程；正常释放的目标从清单移除；无法确认身份时保留清理未完成的诊断。
+- **Launch 原子提交与回滚**：DbgEng `launch` 在目标所有权登记成功后才调用 `da_dbgeng_session_commit_launch` 提交；未提交的 native launch 析构自动回滚。若启动过程被中断且无法确认目标身份，写入 `unconfirmed-launch.json` 保留不确定性，不报告清理完成，也不盲目重试。
+- **Invasive Attach 异常退出保护**：DbgEng 侵入式附加（`invasive`）必须先完成初始 `WaitForEvent` 建立目标上下文，再调用 `AddProcessOptions(DEBUG_PROCESS_DETACH_ON_EXIT)`（在初始事件前调用会返回 `E_UNEXPECTED`）。该设置确保即便 worker 异常崩溃或被强制终止，外部被附加进程也会自动 detach 而非随调试器退出。
+- **TTD Helper 内核归属**：TTD 身份 helper 在控制方登记自身后才允许启动 `TTD.exe`；recorder 以挂起状态创建、登记后再恢复。helper 的独立 Job 对象在创建子进程前建立内核归属：异常退出时自动清理自建子进程，正常完成前解除 kill-on-close 约束以保留自启目标。目标归属必须同时具备父进程实例与创建时间证据，不能仅凭 PID 日志推断。
 
-DbgEng launch 在所有权登记成功后才提交；未提交的 native launch 析构执行回滚。若启动被中断且无法确认目标身份，unconfirmed-launch.json 保留不确定性，不能报告清理完成或盲目重试。
+## 创建与关闭生命周期
 
-TTD helper 在控制方登记自身后才允许启动 recorder；recorder 暂停创建、登记后再恢复。helper 的独立 Job 在创建子进程之前建立内核归属，异常退出清理其自建子进程，正常完成先解除 kill-on-close 约束，保留自启目标。PID 日志本身不能证明目标归属；目标登记还需父实例和创建时间证据。
+- **创建**：参数校验与并发准入 → 会话与打开 Execution 落盘 → 启动候选 worker → 采样实际执行上下文 → 初始化引擎/打开目标并核对身份 → 确认绑定 → 发布为 `active`。候选失败时必须记录失败原因并完成清理；一旦绑定成功，活动期间不再更换 worker。
+- **关闭**：转入 `closing` 并停止接收新普通操作 → 协调当前执行（DbgEng 运行时由所有者线程通过 `EXIT` 唤醒事件等待；`E_PENDING` 后不查询线程/栈帧，不将引擎 BREAK 误作目标停止）→ detach 或停止录制 → 输出归档并释放目标归属 → 等待 worker 退出并确认 → 更新关闭 Execution 与公共摘要。忙时普通关闭可返回明确 busy，重复关闭返回同一关闭操作。
+- **断连处理**：客户端 HTTP/MCP 断开不影响会话；本机业务连接失效触发关闭流程，存活通道断开或心跳超时触发 watchdog 异常清理；两类事件分别更新会话与活动执行状态，无法核实结果的活动执行记为 `unknown`。
 
-## 创建与关闭
+## 录制资源与并发额度
 
-创建：校验/准入 → 会话和打开操作落盘 → 启动候选 worker → 记录实际执行上下文 → 初始化后端/打开目标 → 确认绑定 → 发布活动会话。候选失败需记录原因和清理结果；成功绑定后不再更换。
+- **ETW 录制**：`EtwController`、native ETW 会话、实时消费与输出均位于专用 worker 内。ETW 会话名由 `recording_id` 唯一派生，启动前写入 `recovery.json`。worker 异常退出后，执行侧清理 helper 核对会话名与预期 trace 路径，停止遗留采集；全局 CPU ProfileTime interval 仅在当前值仍等于本会话写入值时才恢复。helper 不恢复原会话，也不保证崩溃后产物完整。
+- **TTD 录制**：专用 worker 管理 `TTD.exe`、身份 helper、超时停止命令和产物归档。recorder 进程退出不等于主 worker 完成归档；强制结束时明确标记 `output_complete = false`，不伪造完整 trace。TTD 回放作为 debug 会话由 DbgEng worker 打开。
+- **全局并发额度**：CPU sampling 与 TTD 的并发额度由控制服务统一管控，防止多 worker 绕过；清理未确认完成前不提前释放额度。
 
-关闭：停止接受普通操作 → 协调当前执行 → detach 或录制停止 → 整理输出、释放目标归属 → 退出 worker 并确认 → 更新关闭操作和公共摘要。忙时普通关闭可返回明确 busy；服务退出在限定时间内协调并按策略收尾。
+## 远端 Windows 节点的 Worker 监管
 
-客户端 HTTP/MCP 断开不销毁会话。服务与 worker 的命令连接失效会进入关闭流程。存活 TCP 连接断开或心跳超时触发 watchdog 异常清理。两类内部事件分别更新会话和执行状态。
+远端 Windows 节点复用与本机相同的 worker 隔离模型，并增加跨主机交付保障（配置与操作见[Windows 远端节点](remote-nodes.md)）：
 
-## 录制资源
-
-ETW 的 controller、native 会话、实时消费和采集产物生成均在专用 worker。采集名称由录制 ID 唯一派生，启动前登记 recovery.json。worker 退出后，执行侧清理 helper 核对名称和输出位置，停止本会话遗留采集；CPU profile interval 仅在仍匹配本会话修改值时恢复。helper 不恢复原会话，也不保证崩溃后的产物完整。
-
-TTD worker 管理 recorder、身份辅助进程、时长停止命令和产物整理。recorder 退出不等于主 worker 已完成归档。强制结束时不得报告完整 trace。TTD 回放仍作为 debug 会话由 DbgEng worker 打开。
-
-CPU sampling 和 TTD 的并发额度由控制服务统一管理，不能因多个 worker 绕过。资源清理未确认时保留额度；ETW 身份保持原服务执行身份语义，TTD 保留现有 recorder 身份选项。
-
-## 交互与后续范围
-
-普通操作使用每会话请求锁并在忙时拒绝，不增加命令队列。状态摘要和强制结束独立于此锁。DbgEng Execute/WaitForEvent 固定在所有者线程。独立控制连接投递带运行代次的中断和按执行 ID 定位的取消，关闭沿用所有者线程的 EXIT 唤醒。控制请求不获取业务请求锁，也不自动升级为 kill。服务负责任务生命周期和有限等待。
-
-目标运行时所有者持续 WaitForEvent(INFINITE)。关闭用 EXIT 唤醒；E_PENDING 后不查询线程/栈帧，也不将引擎 BREAK 当成目标停止，随后 detach。异步输出写 session-output.log，缓存事件有界并记录 gap，事件与 HRESULT 分别留在 engine-events.jsonl / engine-results.jsonl；3C 的 execution.read / session.read 已提供有界公共游标读取。
-
-客户端 `wait_ms` 到期后可继续查询原执行。执行结果无法核实的失联场景记为 `unknown`。Windows Node 使用 `ProcessWorkerSupervisor` 拉起每个 Dump 会话独占的 `dbgatlas-worker.exe`。节点与该子进程仍通过本机 worker 协议通信。控制端与节点通过已配对的 TLS 连接交换打开、诊断和关闭请求。回执包含会话 ID 和执行 ID，节点保留回执直至控制端将其原子写入工作区并登记到中心库。结果输出有独立的字节长度和 SHA-256。
-
-正常关闭会话由节点回收 worker。节点进程或控制服务更换实例后，旧会话保留历史和进程归属，重新调试需要新建会话。节点连续失去控制服务 180 秒或凭据被拒绝时清理持有的 worker。控制端对逾期未投递的操作报告失败，已投递但结果无法核对的操作报告 `unknown`。
+- 节点 `DbgAtlasNode` 服务使用 `ProcessWorkerSupervisor` 在节点本地为每个远端 Dump 或用户态调试会话启动独占的 `dbgatlas-worker.exe`，节点与子进程间仍使用本机 v10 worker 协议通信。
+- 节点沿用控制端分配的 `session_id` 与 `execution_id`，受理命令后继续轮询控制端，使 `execution.cancel` 和 `session.interrupt` 可在长命令完成前送达节点。
+- 执行回执携带独立的字节长度与 SHA-256 摘要，节点保留回执直至控制端将其原子写入工作区并登记到中心库后确认收取；暂时写入失败时节点保留回执并继续处理其他请求。
+- 正常关闭会话时节点回收对应 worker。若节点连续失去控制服务超过 180 秒或凭据被撤销，节点主动清理持有的 worker。节点或控制服务更换运行实例后，已交付但无法确认结果的执行记为 `unknown`，重新调试须新建会话。

@@ -1,51 +1,40 @@
 # 后端执行边界
 
-本文区分目标后端契约与当前 `dbgatlas-adapter` 短调用抽象。环境/会话规格见[环境与会话模型](environment-session-model.md)，进程责任见[进程与生命周期](worker-model.md)。
+本文定义 DbgAtlas 的后端执行契约，以及 backend、native adapter、transport 和 worker 之间的边界。会话语义见[环境与会话模型](environment-session-model.md)，进程所有权见[专用工作进程与生命周期](worker-model.md)，原生执行与等待/中断契约见[原生执行与可靠交互](execution-interaction.md)。
 
-## Backend、adapter 与 transport
+## 核心角色区分
 
-- Backend：提供可操作的调试/采集上下文，负责原生执行和真实状态。
-- Native adapter：封装特定本机能力，例如 DbgEng C ABI；属于后端实现细节。
-- Transport：把请求、结果和事件送到后端，不决定调试命令含义。
-- Worker：隔离和承载后端的进程方式；本轮所有活动会话绑定 DbgAtlas 专用 worker；后续接入既有后端仍需保持其独立所有权。
+- **Backend**：提供可操作的调试或采集上下文（如 Windows DbgEng、Linux GDB、ETW、TTD），负责原生命令执行、事件消费和真实状态回报。
+- **Native adapter**：封装特定平台本机能力的自有 C++ DLL 及 Rust safe wrapper（如 `dbgatlas_dbgeng.dll`、`dbgatlas_etw.dll`），属于后端实现细节，而非跨平台统一抽象。
+- **Transport**：在控制服务与执行侧之间传递请求、结果、控制信号和事件（如本机 loopback TCP IPC 或远端节点 TLS 连接），不解释调试命令语义。
+- **Worker**：隔离并承载单个活动会话的专用进程，与活动会话一对一固定绑定。
 
-同一后端可有本机或远端连接方式。后端协议、控制端 RPC/MCP 和 native C ABI 是不同边界；不能直接把指针、本机句柄或控制端的绝对路径传成通用远端参数。
+后端执行协议、控制端 `/rpc` 与 `/mcp` 协议、以及 native C ABI 是三个独立边界。进程内指针、本机句柄或控制端绝对路径不得直接透传为跨环境参数。
 
-## 目标契约
+## 后端最小契约
 
 | 职责 | 最小语义 |
 | --- | --- |
-| 发现与建立 | 环境、后端类型/能力、创建或接入、目标关联 |
-| 原生执行 | 会话、操作身份、原生命令/脚本、执行上下文 |
-| 结果 | 完成情况、后端错误、输出预览、完整输出引用 |
-| 状态与事件 | 连接及目标状态、来源与未知信息；运行事件不依赖命令文本猜测 |
-| 控制 | 查询、中断、关闭与支持的处置方式；明确进程所有权 |
-| 输出访问 | 执行侧文件位置与逻辑输出引用分离，本机映射/后续远端取回 |
+| 发现与建立 | 环境归属、后端类型与能力声明、打开或接入目标、确认目标身份 |
+| 原生执行 | 绑定会话与执行 ID、原样传递原生命令或脚本、采样实际执行上下文 |
+| 结果交付 | 执行状态、后端原生错误码、有界输出预览、完整输出与产物引用 |
+| 状态与事件 | 引擎活动、连接与目标状态、观察来源与时间；不解析命令文本猜测状态 |
+| 独立控制 | 观察查询、协作取消（`execution.cancel`）、目标中断（`session.interrupt`）、正常关闭与强制清理 |
+| 输出访问 | 执行侧文件路径与工作区逻辑引用分离；本机受控落盘，远端按回执交付并归档 |
 
-表中是职责而非要求公开等量 MCP 工具。保留后端原生文本、错误和扩展字段，避免将所有寄存器、断点、符号命令包装成平台私有语义。必要的结构化控制不能被正在执行的命令永久阻塞。
+后端能力区分“后端类型支持什么”和“当前会话实际可用什么”（例如非侵入附加只提供观察能力，不支持目标运行控制）；不支持的控制操作必须明确报错。原生命令可能修改目标或调试器状态，不按命令白名单推断只读性或放行插队。
 
-能力需说明“后端支持什么”和“当前会话实际可用什么”；不支持的操作明确报错。原生 exec 能修改目标和调试器配置，不能整体标记为只读，也不能只靠命令白名单推断执行后的现场状态。
+## 当前后端与传输实现
 
-## 实施阶段
+| 后端 | 承载与通信方式 | 适用范围 |
+| --- | --- | --- |
+| Windows DbgEng | 专用 `dbgatlas-worker.exe` + C++ DbgEng adapter（C ABI `0.11.0`）+ 本机 v10 JSONL TCP IPC | 本机用户态 launch/attach、Dump、TTD 回放、KDNET 内核调试 |
+| Windows ETW / TTD | 专用 `dbgatlas-worker.exe` + C++ ETW adapter（C ABI `0.3`）或受控 `TTD.exe` helper + 本机 v10 IPC | 本机 ETW 实时/文件采集（含 CPU 采样）与 TTD 录制 |
+| Windows 远端节点 | 节点 `DbgAtlasNode` 服务经独立 TLS 接入控制端，并在节点本地监管专用 `dbgatlas-worker.exe`（v10 IPC） | 远端 Dump 诊断（`dump.diagnostics.v1`）、远端用户态调试（`debug.user_mode.v1`）及节点命令/传输/转发 |
+| Linux GDB | 控制服务为每个会话直接管理独立 GDB 子进程，通过原生 GDB/MI 异步协议通信 | 本机 Linux 用户态 launch/attach 调试 |
 
-迭代 2 实现环境/会话绑定、后端进程所有权、连接与执行责任分离，并让当前本机 debug、ETW 和 TTD 录制路径通过专用 worker 边界。允许最小必要的请求/响应调整，需同步 CLI、RPC/MCP、测试和文档，不强行保留本机 worker 字段作为平台概念。
+## 内部短调用抽象的定位
 
-迭代 3 采用 Session + Execution：session.exec 接受原生命令，execution.* 追踪执行与输出，session.get/read 观察现场和会话事件。等待超时只结束本次等待，不能隐含杀 worker；execution.cancel、session.interrupt 和 session.kill 分别表达取消执行、中断目标和强制清理。命名与接口契约见[执行交互方案](execution-interaction.md)；具体 MCP 版本、Tasks 映射及客户端兼容策略在实际验证后确定，不声称当前已支持。
+`dbgatlas-adapter`（`AdapterId`、`Capability`、`Invocation`、`InvocationResult`、`Adapter::invoke()`）与 `dbgatlas-core::Core` 仅承载通用短调用与基础登记职责，不覆盖长会话连接、进程所有权和独立中断控制。调试与录制主链路直接由 `dbgatlas-service` 的会话/执行协调器、worker 监管器和具体后端驱动，不强制所有路径经过同步 `Core::invoke()`。
 
-迭代 6 实现远端 transport、连接身份、断线核对和文件回收。操作重试需先核对执行结果，不承诺跨崩溃的 exactly-once；结果无法确认时保留未知。迭代 2 的接口可表达远端，不等于已经完成远端验证。
-
-## 当前实现及限制
-
-`dbgatlas-adapter` 当前定义 `AdapterId`、`Capability`、`Invocation`、`InvocationResult` 和同步 `Adapter::invoke()`。`Invocation` 带可选本机 workspace/output `PathBuf`；结果包含 payload、产物及原始输出。`dbgatlas-core::Core` 查找 adapter、调用并登记记录。
-
-此抽象没有完整的会话连接、进程所有权和异步中断契约；不能直接升级成覆盖所有后端的大接口。现有调试链路主要由 `ServiceHost`、`WorkerSupervisor` 与 worker 消息执行，不是全部经过 `Core::invoke()`。
-
-现有 worker protocol v9 是内部本机 JSONL 协议，包含 `StartDebugSession`、`EvalDebugCommand` 等请求及本机 `artifact_dir`。它可以作为本地实现材料，但不能直接视为最终跨机器协议。
-
-旧文档“第一版不设计 session trait/streaming callback”只反映早期短调用范围，不再限制当前环境、会话和进程架构调整。仍不引入与已实现路径无关的大型事件总线、插件系统或统一命令语言。
-
-## 后端实现选择
-
-自有 DbgEng/ETW native 能力继续通过 safe wrapper 隔离 FFI；GDB 等可使用原生结构化协议，其他后端可使用库或子进程。官方 DbgX MCP 是否替代某条现有路径，须验证工具 schema、状态、长命令、中断、关闭和客户端兼容性后决定。
-
-不要求所有后端链接 C++ DLL，也不因采用 exec 就把后端降为没有状态与生命周期的终端。具体 crate 拆分以依赖和可验证职责为准。
+同样，内部 worker 协议 v10（`dbgatlas-worker-protocol`）服务于同一机器内控制端或节点与专用 worker 的通信，包含本地目录参数，不直接复用作跨机器协议；跨机器通信通过独立的节点 TLS 协议与回执机制完成。自有 Windows 能力通过局部 C ABI 与 safe wrapper 隔离 FFI，其他后端按其最合适的原生协议或子进程方式接入，不要求统一封装为 C++ DLL。
