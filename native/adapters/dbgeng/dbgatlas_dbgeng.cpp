@@ -557,6 +557,14 @@ int32_t set_output(DA_DbgEngTextView* out, const std::string& text) {
 
 #ifdef _WIN32
 
+// Suppress interactive symsrv/WinINet UI prompts (certificate warnings, proxy auth, EULA)
+// so headless Windows services and remote node workers cannot deadlock in Session 0.
+#ifndef SYMOPT_NO_PROMPTS
+constexpr ULONG kSymOptNoPrompts = 0x00080000UL;
+#else
+constexpr ULONG kSymOptNoPrompts = SYMOPT_NO_PROMPTS;
+#endif
+
 int32_t query_session_interfaces(DbgEngSession& session) {
     HRESULT hr = session.client->QueryInterface(__uuidof(IDebugControl), reinterpret_cast<void**>(session.control.put()));
     if (FAILED(hr)) {
@@ -565,6 +573,10 @@ int32_t query_session_interfaces(DbgEngSession& session) {
     hr = session.client->QueryInterface(__uuidof(IDebugSymbols), reinterpret_cast<void**>(session.symbols.put()));
     if (FAILED(hr)) {
         return fail_hr("IDebugClient::QueryInterface(IDebugSymbols)", hr);
+    }
+    hr = session.symbols->AddSymbolOptions(kSymOptNoPrompts);
+    if (FAILED(hr)) {
+        return fail_hr("IDebugSymbols::AddSymbolOptions(SYMOPT_NO_PROMPTS)", hr);
     }
     hr = session.client->QueryInterface(__uuidof(IDebugDataSpaces), reinterpret_cast<void**>(session.data_spaces.put()));
     if (FAILED(hr)) {
